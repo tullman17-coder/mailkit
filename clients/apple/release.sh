@@ -4,6 +4,7 @@
 #
 #   clients/apple/release.sh mac         build the signed Mac app and install it in ~/Applications
 #   clients/apple/release.sh testflight  archive the iPhone/iPad app and upload it for internal TestFlight testers
+#   clients/apple/release.sh upload      upload the existing archive again (after fixing the Xcode account login)
 set -euo pipefail
 cd "${0:A:h}/../.."
 
@@ -44,11 +45,14 @@ mac)
   open ~/Applications/MailKit.app
   print "Installed MailKit build $build in ~/Applications."
   ;;
-testflight)
+testflight|upload)
   archive=build/MailKit-$build.xcarchive
-  xcodebuild -project $project -scheme MailKit -configuration Release \
-    -destination 'generic/platform=iOS' -derivedDataPath build/apple-device \
-    -archivePath $archive -allowProvisioningUpdates archive
+  if [[ $1 == testflight ]]; then
+    xcodebuild -project $project -scheme MailKit -configuration Release \
+      -destination 'generic/platform=iOS' -derivedDataPath build/apple-device \
+      -archivePath $archive -allowProvisioningUpdates archive
+  fi
+  [[ -d $archive ]] || { print -u2 "No archive for build $build; run: clients/apple/release.sh testflight"; exit 1; }
   upload=build/ExportOptions-build$build-upload.plist
   cp clients/apple/ExportOptions.plist $upload
   plutil -replace destination -string upload $upload
@@ -58,6 +62,6 @@ testflight)
   print "Uploaded build $build. After Apple finishes processing, install it from TestFlight."
   ;;
 *)
-  print -u2 "usage: clients/apple/release.sh mac|testflight"; exit 2
+  print -u2 "usage: clients/apple/release.sh mac|testflight|upload"; exit 2
   ;;
 esac
