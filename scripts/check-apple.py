@@ -4,7 +4,9 @@ import http.server
 import json
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
+import tempfile
 import threading
 import urllib.parse
 
@@ -55,10 +57,15 @@ if __name__ == '__main__':
     assert info['UIBackgroundModes'] == ['fetch']
     (root / 'build').mkdir(exist_ok=True)
     binary = root / 'build/apple-checks'
+    # The cache is keyed by path. One reached through a symlink (~/Documents -> another
+    # volume) and its real path is seen as two copies of each module, which crashes swiftc,
+    # so every run builds its own cache under the resolved path.
+    module_cache = tempfile.mkdtemp(prefix='swift-check-cache-', dir=(root / 'build').resolve())
     subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-strict-concurrency=complete', '-warnings-as-errors',
                     'clients/apple/MailKit/Models.swift', 'clients/apple/MailKit/MailAPI.swift',
-                    'clients/apple/Tests/Checks.swift', '-module-cache-path', 'build/swift-check-cache',
+                    'clients/apple/Tests/Checks.swift', '-module-cache-path', module_cache,
                     '-o', str(binary)], cwd=root, check=True)
+    shutil.rmtree(module_cache, ignore_errors=True)
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
