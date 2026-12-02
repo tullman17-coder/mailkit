@@ -17,7 +17,7 @@ struct MailRootView: View {
             if store.isConnected {
                 mailNavigation
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if store.busy {
+                    if store.isLoading {
                         HStack {
                             ProgressView().controlSize(.small)
                             Text("Updating mail…").font(.caption).foregroundStyle(.secondary)
@@ -82,7 +82,7 @@ struct MailRootView: View {
         return List(selection: Binding(get: { store.selectedFolder?.id }, set: { id in
             if let folder = store.mailboxes.first(where: { $0.id == id }) {
                 preferredCompactColumn = .content
-                store.perform { try await store.selectFolder(folder) }
+                store.navigate { try await store.selectFolder(folder) }
             }
         })) {
             Section("Mailboxes") {
@@ -98,8 +98,11 @@ struct MailRootView: View {
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("Mailbox: \(titles[folder.id] ?? folder.railTitle)")
                         .accessibilityValue(folder.unseen.flatMap { $0 > 0 ? "\($0) unread" : nil } ?? "")
-                    }.disabled(store.busy)
+                    }
                 }
+            }
+            Section {
+                Button("Add account", systemImage: "plus.circle") { addingAccount = true }
             }
         }
         .navigationTitle("Mailboxes")
@@ -172,7 +175,7 @@ private struct MessageListView: View {
         @Bindable var store = store
         List(selection: Binding(get: { store.selectedMessage?.id }, set: { id in
             if let message = store.messages.first(where: { $0.id == id }) {
-                store.perform { try await store.openMessage(message) }
+                store.navigate { try await store.openMessage(message) }
             }
         })) {
             ForEach(sortOrder.apply(to: store.messages)) { message in
@@ -214,7 +217,7 @@ private struct MessageListView: View {
         }
         .overlay {
             if store.messages.isEmpty {
-                if store.busy { ProgressView("Loading mail…") }
+                if store.isLoading { ProgressView("Loading mail…") }
                 else { ContentUnavailableView(store.selectedFolder == nil ? "Choose a mailbox" : "No matching messages", systemImage: "tray", description: Text(store.selectedFolder == nil ? "Add or select an account to see its mailboxes." : "Try All mail in the filter menu, change your search, or refresh.")) }
             }
         }
@@ -223,9 +226,9 @@ private struct MessageListView: View {
         }
         .navigationTitle(store.selectedFolder.map { MailFolder.titles(store.mailboxes)[$0.id] ?? $0.railTitle } ?? "Messages")
         .searchable(text: $store.searchText, prompt: "Search this mailbox")
-        .onSubmit(of: .search) { store.perform { try await store.loadMessages() } }
+        .onSubmit(of: .search) { store.navigate { try await store.loadMessages() } }
         .onChange(of: store.searchText) { _, value in
-            if value.isEmpty, store.selectedFolder != nil { store.perform { try await store.loadMessages() } }
+            if value.isEmpty, store.selectedFolder != nil { store.navigate { try await store.loadMessages() } }
         }
         .refreshable {
             do { try await store.refresh() } catch { store.error = error.localizedDescription }
@@ -244,7 +247,6 @@ private struct MessageListView: View {
                 }.disabled(store.accounts.isEmpty)
             }
         }
-        .disabled(store.busy)
     }
 }
 
@@ -259,7 +261,7 @@ private struct MailboxRails: View {
                 HStack(spacing: 8) {
                     ForEach(store.accounts) { account in
                         AccountTab(account: account, selected: store.selectedAccount?.id == account.id) {
-                            store.perform { try await store.selectAccount(account) }
+                            store.navigate { try await store.selectAccount(account) }
                         }
                     }
                     Button("Add account", systemImage: "plus") { addingAccount = true }
@@ -284,7 +286,7 @@ private struct MailboxRails: View {
                                 folder.unseen.flatMap { $0 > 0 ? "\($0) unread" : nil }
                             ].compactMap { $0 }.joined(separator: ", ")
                             Button {
-                                store.perform { try await store.selectFolder(folder) }
+                                store.navigate { try await store.selectFolder(folder) }
                             } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: folderIcon(folder.role))
@@ -302,7 +304,7 @@ private struct MailboxRails: View {
                             .accessibilityLabel("Mailbox: \(titles[folder.id] ?? folder.railTitle)")
                             .accessibilityValue(status)
                         }
-                        if store.mailboxes.isEmpty && store.busy { ProgressView().frame(minHeight: 44) }
+                        if store.mailboxes.isEmpty && store.isLoading { ProgressView().frame(minHeight: 44) }
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 2)
@@ -315,7 +317,7 @@ private struct MailboxRails: View {
             HStack {
                 Menu {
                     Picker("Filter messages", selection: Binding(get: { store.messageFilter }, set: { filter in
-                        store.perform { try await store.setMessageFilter(filter) }
+                        store.navigate { try await store.setMessageFilter(filter) }
                     })) {
                         ForEach(MessageFilter.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
@@ -338,10 +340,9 @@ private struct MailboxRails: View {
             .font(.subheadline)
             .padding(.horizontal)
             .padding(.vertical, 10)
-            .disabled(store.busy || store.selectedFolder == nil)
+            .disabled(store.selectedFolder == nil)
         }
         .background(.bar)
-        .disabled(store.busy)
     }
 }
 
@@ -398,7 +399,8 @@ private struct MessageDetailView: View {
                     Label("Attachments are available in your provider’s app.", systemImage: "paperclip").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            .textSelection(.enabled)
+            // No .textSelection here: on macOS, selectable SwiftUI text in this view sends the
+            // accessibility tree into unbounded recursion (stack overflow) while a message loads.
             .padding()
             if message.hasRemoteImages && !showRemoteImages {
                 HStack {
@@ -415,11 +417,10 @@ private struct MessageDetailView: View {
             if let html = message.renderableHTML {
                 SafeMailHTML(html: html, allowRemoteImages: showRemoteImages)
             } else if let text = message.bodyText, !text.isEmpty {
-                ScrollView {
-                    Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding()
-                }
+                // Plain text goes through the same sandboxed web view, which keeps it selectable.
+                SafeMailHTML(html: SafeMailHTML.plainText(text))
             } else {
-                ScrollView { Text(message.snippet.isEmpty ? "This message has no readable body." : message.snippet).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding() }
+                ScrollView { Text(message.snippet.isEmpty ? "This message has no readable body." : message.snippet).frame(maxWidth: .infinity, alignment: .leading).padding() }
             }
         }
         .navigationTitle("Message")
@@ -634,6 +635,7 @@ private struct MailSettingsView: View {
     @State private var disconnecting = false
     @State private var result: String?
     @State private var testing = false
+    @State private var adding = false
 
     var body: some View {
         NavigationStack {
@@ -643,7 +645,7 @@ private struct MailSettingsView: View {
                     Label(store.engineURL.hasPrefix("https:") ? "Encrypted engine connection" : "Local engine connection", systemImage: "lock.shield").foregroundStyle(.secondary)
                     Button("Disconnect this device", role: .destructive) { disconnecting = true }
                 }
-                Section("Accounts") {
+                Section {
                     ForEach(store.accounts) { account in
                         VStack(alignment: .leading, spacing: 8) {
                             Text(account.name).font(.headline)
@@ -662,7 +664,8 @@ private struct MailSettingsView: View {
                             }.buttonStyle(.borderless)
                         }.padding(.vertical, 4)
                     }
-                }
+                    Button("Add account", systemImage: "plus.circle") { adding = true }
+                } header: { Text("Accounts") }
                 Section {
                     NavigationLink("Mail routing rules") { MailRulesView() }
                 } footer: { Text("Rules run on your engine as messages arrive, including while this app is closed.") }
@@ -670,6 +673,7 @@ private struct MailSettingsView: View {
             .formStyle(.grouped)
             .navigationTitle("Settings")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .sheet(isPresented: $adding) { AddAccountView() }
             .confirmationDialog("Remove \(removal?.address ?? "account") from your engine?", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }), titleVisibility: .visible) {
                 if let account = removal {
                     Button("Remove account", role: .destructive) {
@@ -814,6 +818,12 @@ private struct SafeMailHTML {
     var allowRemoteImages = false
 
     func makeCoordinator() -> Coordinator { Coordinator() }
+
+    /// Escapes a plain-text body for display: markup in it is shown literally, never interpreted.
+    static func plainText(_ text: String) -> String {
+        let escaped = text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+        return "<pre style=\"font: -apple-system-body; font-size: 14px; margin: 16px\">\(escaped)</pre>"
+    }
 
     private func makeWebView(coordinator: Coordinator) -> WKWebView {
         let configuration = WKWebViewConfiguration()

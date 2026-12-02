@@ -181,6 +181,9 @@ final class MailStore {
     var selectedMessage: MailMessage?
     var isConnected = false
     var busy = false
+    /// Navigation loads in flight. They never block the interface: a newer selection supersedes them.
+    var loads = 0
+    var isLoading: Bool { busy || loads > 0 }
     var error: String?
     var engineURL = ""
     var apiToken = ""
@@ -190,6 +193,12 @@ final class MailStore {
     private var generation = UUID()
     private var messageRequest = UUID()
     private let webAuth = BrowserSignIn()
+    // Last-seen data, shown instantly while the engine is asked for fresh copies. Memory only.
+    private var folderCache: [String: [MailFolder]] = [:]
+    private var listCache: [String: [MailMessage]] = [:]
+    private var bodyCache: [String: MailMessage] = [:]
+    private var bodyOrder: [String] = []
+    private static let bodyCacheLimit = 60
 
     init() {
         if let saved = ConnectionKeychain.read() {
@@ -213,6 +222,30 @@ final class MailStore {
         }
     }
 
+    /// Run a selection or load without the busy gate, so a click is never ignored while mail is loading.
+    func navigate(_ operation: @escaping @MainActor () async throws -> Void) {
+        loads += 1
+        Task { @MainActor in
+            defer { loads -= 1 }
+            do { try await operation() }
+            catch is CancellationError { }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func listKey(_ account: String, _ folder: String, _ filter: MessageFilter) -> String { "\(account)\u{1F}\(folder)\u{1F}\(filter.rawValue)" }
+
+    private func remember(_ message: MailMessage) {
+        bodyCache[message.id] = message
+        bodyOrder.removeAll { $0 == message.id }
+        bodyOrder.append(message.id)
+        if bodyOrder.count > Self.bodyCacheLimit { bodyCache[bodyOrder.removeFirst()] = nil }
+    }
+
+    private func clearCaches() {
+        folderCache = [:]; listCache = [:]; bodyCache = [:]; bodyOrder = []
+    }
+
     private func client() throws -> MailAPI {
         guard let api else { throw MailError(message: "Connect to your MailKit engine first.") }
         return api
@@ -228,6 +261,7 @@ final class MailStore {
         let accounts: [MailAccount] = try await candidate.request(["accounts"])
         try ConnectionKeychain.save(SavedConnection(url: base.absoluteString, token: token))
         generation = UUID()
+        clearCaches()
         api = candidate
         engineURL = base.absoluteString
         apiToken = token
@@ -279,6 +313,7 @@ final class MailStore {
         let folders: [MailFolder] = try await client().request(["mailboxes"], query: ["account": account.id])
         guard stamp == generation, selectedAccount?.id == account.id else { return }
         mailboxes = folders.filter(\.selectable)
+        folderCache[account.id] = mailboxes
         if let open = selectedFolder, let folder = mailboxes.first(where: { $0.id == open.id }) {
             selectedFolder = folder
             try await loadMessages()
@@ -298,6 +333,7 @@ final class MailStore {
         generation = UUID()
         webAuth.cancel()
         LastLocation.clear()
+        clearCaches()
         api = nil; apiToken = ""; isConnected = false
         accounts = []; mailboxes = []; messages = []
         selectedAccount = nil; selectedFolder = nil; selectedMessage = nil
@@ -314,12 +350,25 @@ final class MailStore {
         let stamp = generation
         messageRequest = UUID()
         selectedAccount = account; selectedFolder = nil; selectedMessage = nil
-        mailboxes = []; messages = []; searchText = ""
+        mailboxes = folderCache[account.id] ?? []; messages = []; searchText = ""
         LastLocation.save(account: account.id, folder: nil)
+        // With folders cached, open the mailbox now and refresh the folder list alongside it.
+        if let cached = folderCache[account.id],
+           let folder = cached.first(where: { $0.name == preferredFolder }) ?? cached.first(where: { $0.role == "inbox" }) ?? MailFolder.railOrdered(cached).first {
+            async let opened: Void = selectFolder(folder)
+            let rows: [MailFolder] = try await client().request(["mailboxes"], query: ["account": account.id])
+            if stamp == generation, selectedAccount?.id == account.id {
+                mailboxes = rows.filter(\.selectable)
+                folderCache[account.id] = mailboxes
+            }
+            try await opened
+            return
+        }
         let rows: [MailFolder] = try await client().request(["mailboxes"], query: ["account": account.id])
         guard stamp == generation, selectedAccount?.id == account.id else { return }
         let folders = rows.filter(\.selectable)
         mailboxes = folders
+        folderCache[account.id] = folders
         guard let folder = folders.first(where: { $0.name == preferredFolder })
                 ?? folders.first(where: { $0.role == "inbox" })
                 ?? MailFolder.railOrdered(folders).first else { return }
@@ -327,7 +376,8 @@ final class MailStore {
     }
 
     func selectFolder(_ folder: MailFolder) async throws {
-        selectedFolder = folder; selectedMessage = nil; messages = []; searchText = ""
+        selectedFolder = folder; selectedMessage = nil; searchText = ""
+        messages = selectedAccount.flatMap { listCache[listKey($0.id, folder.name, messageFilter)] } ?? []
         if let account = selectedAccount { LastLocation.save(account: account.id, folder: folder.name) }
         try await loadMessages()
     }
@@ -347,6 +397,7 @@ final class MailStore {
               selectedAccount?.id == account.id, selectedFolder?.id == folder.id,
               search == searchText, filter == messageFilter else { return }
         messages = rows
+        if search.isEmpty { listCache[listKey(account.id, folder.name, filter)] = rows }
         if let selected = selectedMessage, !rows.contains(where: { $0.id == selected.id }) {
             selectedMessage = nil
         }
@@ -354,15 +405,22 @@ final class MailStore {
 
     func setMessageFilter(_ filter: MessageFilter) async throws {
         messageFilter = filter
-        messages = []; selectedMessage = nil
+        selectedMessage = nil
+        messages = selectedAccount.flatMap { account in selectedFolder.flatMap { listCache[listKey(account.id, $0.name, filter)] } } ?? []
         try await loadMessages()
     }
 
     func openMessage(_ message: MailMessage) async throws {
         let stamp = generation
+        if let cached = bodyCache[message.id], cached.flagged == message.flagged, cached.unread == message.unread {
+            selectedMessage = cached
+            return
+        }
         selectedMessage = message
         let full: MailMessage = try await client().request(["messages", message.id], query: ["account": message.accountID, "mailbox": message.mailbox])
-        guard stamp == generation, selectedMessage?.id == message.id else { return }
+        guard stamp == generation else { return }
+        remember(full)
+        guard selectedMessage?.id == message.id else { return }
         selectedMessage = full
     }
 
@@ -371,6 +429,7 @@ final class MailStore {
         var body: [String: Any] = ["native_id": message.nativeID]
         if let mailbox { body["mailbox"] = mailbox }
         let _: Ignored = try await client().request(["messages", message.id, action], query: ["account": message.accountID, "mailbox": message.mailbox], method: "POST", body: body)
+        bodyCache[message.id] = nil
         if action == "move" { selectedMessage = nil }
         try await loadMessages()
         if selectedMessage?.id == message.id, let updated = messages.first(where: { $0.id == message.id }) { try await openMessage(updated) }
@@ -390,6 +449,7 @@ final class MailStore {
     func addAccount(_ form: AccountForm) async throws {
         let api = try client()
         let stamp = generation
+        let added: MailAccount
         if form.preset.requiresOAuth {
             let clientID = form.clientID.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clientID.isEmpty else { throw MailError(message: "Configure the provider's registered OAuth client ID first.") }
@@ -403,14 +463,16 @@ final class MailStore {
             }
             let callback = try await webAuth.signIn(url: url, scheme: scheme)
             guard stamp == generation else { throw CancellationError() }
-            let _: MailAccount = try await api.request(["oauth", "complete"], method: "POST", body: ["state": start.state, "callback_url": callback.absoluteString])
+            added = try await api.request(["oauth", "complete"], method: "POST", body: ["state": start.state, "callback_url": callback.absoluteString])
         } else {
             guard !form.password.isEmpty else { throw MailError(message: "Enter your provider's app password or mailbox password.") }
             let _: Ignored = try await api.request(["accounts", "validate"], method: "POST", body: form.body)
             guard stamp == generation else { throw CancellationError() }
-            let _: MailAccount = try await api.request(["accounts"], method: "POST", body: form.body)
+            added = try await api.request(["accounts"], method: "POST", body: form.body)
         }
         try await loadAccounts()
+        // Open the new account so it is obvious the add worked.
+        if let account = accounts.first(where: { $0.id == added.id }) { navigate { try await self.selectAccount(account) } }
     }
 
     func testAccount(_ account: MailAccount) async throws -> String {

@@ -190,7 +190,7 @@ struct ProviderPreset: Identifiable {
     var requiresOAuth = false
     let note: String
     static let all: [Self] = [
-        .init(id: "gmail", name: "Google / Gmail", imapHost: "imap.gmail.com", smtpHost: "smtp.gmail.com", requiresOAuth: true, note: "Sign in with a registered Google iOS OAuth client. Workspace policy may require administrator approval."),
+        .init(id: "gmail", name: "Google / Gmail", imapHost: "imap.gmail.com", smtpHost: "smtp.gmail.com", note: "Use a Google app password: turn on 2-Step Verification, then create one at myaccount.google.com/apppasswords. Google Workspace admins can turn app passwords off."),
         .init(id: "microsoft", name: "Outlook / Microsoft 365", imapHost: "outlook.office365.com", smtpHost: "smtp-mail.outlook.com", requiresOAuth: true, note: "Sign in with a registered Microsoft app. IMAP and SMTP AUTH must be enabled. Business accounts use smtp.office365.com."),
         .init(id: "icloud", name: "iCloud Mail", imapHost: "imap.mail.me.com", smtpHost: "smtp.mail.me.com", note: "Create an app-specific password in your Apple Account. Use your full email address."),
         .init(id: "yahoo", name: "Yahoo Mail", imapHost: "imap.mail.yahoo.com", smtpHost: "smtp.mail.yahoo.com", note: "Generate an app password in Yahoo Account Security."),
@@ -225,7 +225,7 @@ struct AccountForm {
     }
     var body: [String: Any] {
         ["address": address.trimmingCharacters(in: .whitespacesAndNewlines), "name": name,
-         "provider": providerID == "yahoo" ? "yahoo" : "imap", "auth": "app_password",
+         "provider": ["gmail", "yahoo"].contains(providerID) ? providerID : "imap", "auth": "app_password",
          "username": username.isEmpty ? address.trimmingCharacters(in: .whitespacesAndNewlines) : username,
          "password": password, "smtp_username": smtpUsername, "smtp_password": smtpPassword, "discover": false,
          "imap": ["host": imapHost, "port": imapPort, "tls": !imapSTARTTLS, "starttls": imapSTARTTLS],

@@ -22,6 +22,11 @@ struct Checks {
             assert(incoming["tls"] as! Bool != incoming["starttls"] as! Bool)
             assert(outgoing["tls"] as! Bool != outgoing["starttls"] as! Bool)
         }
+        var gmailForm = AccountForm()
+        gmailForm.apply(ProviderPreset.all.first { $0.id == "gmail" }!)
+        assert(!gmailForm.preset.requiresOAuth, "Gmail accounts are added with an app password")
+        assert(gmailForm.body["provider"] as? String == "gmail" && gmailForm.body["auth"] as? String == "app_password")
+        assert((gmailForm.body["imap"] as! [String: Any])["host"] as? String == "imap.gmail.com")
         let fixture = #"{"id":"m1","account_id":"work","native_id":"42","mailbox":"INBOX","subject":"Example","date":"2026-09-10T12:00:00Z","snippet":"Body","from":[{"address":"sender@example.com","name":"Sender"}],"to":[],"reply_to":[],"unread":true,"flagged":false,"has_attachments":false,"body_text":"Body","body_html":null}"#
         let message = try JSONDecoder().decode(MailMessage.self, from: Data(fixture.utf8))
         assert(message.accountID == "work" && message.nativeID == "42" && message.bodyText == "Body")
