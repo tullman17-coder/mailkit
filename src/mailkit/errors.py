@@ -70,3 +70,25 @@ class RateLimitError(MailkitError):
 class ConfigError(MailkitError):
     exit_code = ExitCode.USAGE
     code = "config"
+
+
+def explain_network_error(exc: BaseException, *, host: str = "", account_id: str = "") -> str:
+    """Turn getaddrinfo / socket failures into a sentence a person can act on."""
+    raw = str(exc)
+    lower = raw.lower()
+    errno = getattr(exc, "errno", None)
+    nodename = (
+        errno == 8
+        or "nodename nor servname" in lower
+        or "name or service not known" in lower
+        or "nodename" in lower
+    )
+    if nodename:
+        where = host or "the mail server"
+        return (
+            f"Can't find {where} — that hostname doesn't exist. "
+            "Registrar-hosted mail (Porkbun, Namecheap, GoDaddy) uses the provider's public IMAP host, "
+            "not imap.yourdomain.com. Run mailkit doctor --repair or set the IMAP host in account settings."
+        )
+    prefix = f"IMAP connect failed for {account_id}: " if account_id else ""
+    return prefix + raw

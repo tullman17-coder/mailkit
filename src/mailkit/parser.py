@@ -117,7 +117,16 @@ def parse_rfc822(
     from_addrs = parse_addresses(parsed.get("From"))
     to_addrs = parse_addresses(parsed.get("To"))
     cc_addrs = parse_addresses(parsed.get("Cc"))
+    # Preserve raw values (including folding), not decoded/normalized URL tokens.
+    unsubscribe_headers = {}
+    unsubscribe_ambiguous = False
+    for header in ("List-Unsubscribe", "List-Unsubscribe-Post"):
+        unsubscribe_ambiguous |= len(parsed.get_all(header, [])) > 1
+        values = [value for name, value in parsed.raw_items() if name.lower() == header.lower()]
+        unsubscribe_headers[header.lower().replace("-", "_")] = "\n ".join(values)
     return Message(
+        **unsubscribe_headers,
+        list_unsubscribe_ambiguous=unsubscribe_ambiguous,
         id=msg_id,
         account_id=account_id,
         provider_id=provider_id,

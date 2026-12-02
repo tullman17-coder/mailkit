@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import queue
+import socket
 import threading
 import time
 from typing import Any, Callable
@@ -14,6 +16,8 @@ from mailkit.models import Event, utcnow
 from mailkit.providers.imap_smtp import ImapSmtpProvider
 
 log = get_logger("mailkit.idle")
+_RESPONSE_TIMEOUT_SECONDS = 10.0  # Preserve the previous DONE response budget.
+_SEND_TIMEOUT_SECONDS = 1.0
 
 
 class IdleWatcher:
@@ -34,6 +38,11 @@ class IdleWatcher:
                 if typ != "OK":
                     raise RuntimeError(f"cannot select {mailbox}")
                 last_uid = 0
+                try:
+                    # Index mail already in the folder so the UI is not empty.
+                    provider.list_messages(mailbox, limit=80)
+                except Exception as exc:
+                    log.warning("initial mailbox index failed account=%s: %s", account.id, exc)
                 try:
                     uids = provider.recent_uids(mailbox, None)
                     last_uid = max(uids) if uids else 0
@@ -146,40 +155,107 @@ def _wait_idle(client, duration: float, stop: threading.Event) -> bool:
 
 
 def _idle_legacy(client, duration: float, stop: threading.Event) -> bool:
+    if stop.is_set() or duration <= 0:
+        return False
     sock = client.socket()
+    original_timeout = sock.gettimeout()
     tag = client._new_tag()
-    client.send(f"{tag} IDLE\r\n".encode("ascii"))
-    sock.settimeout(1.0)
-    deadline = time.time() + duration
-    continuation = False
-    notified = False
-    buf = b""
-    while time.time() < deadline and not stop.is_set():
+    responses = queue.Queue()
+
+    def read_responses():
+        # Only imaplib reads: its buffered file may already contain later replies
+        # or FETCH literals. Socket recv/select cannot safely replace that reader.
         try:
-            chunk = sock.recv(4096)
-        except TimeoutError:
-            continue
-        except OSError:
-            raise
-        if not chunk:
-            raise ConnectionError("IMAP socket closed during IDLE")
-        buf += chunk
-        while b"\r\n" in buf:
-            line, buf = buf.split(b"\r\n", 1)
-            upper = line.upper()
-            if upper.startswith(b"+"):
-                continuation = True
-            if any(tok in upper for tok in (b"EXISTS", b"EXPUNGE", b"FETCH", b"RECENT")):
-                notified = True
-                deadline = time.time()
-    if continuation:
-        try:
-            client.send(b"DONE\r\n")
-            sock.settimeout(10)
             while True:
-                line = sock.recv(4096)
-                if not line or tag.encode() in line:
-                    break
-        except Exception:
+                response = client._get_response()
+                client._check_bye()
+                complete = client.tagged_commands[tag] is not None
+                responses.put((response, complete))
+                if complete:
+                    return
+        except Exception as exc:
+            responses.put(exc)
+
+    def send(data):
+        # A socket timeout would also affect the concurrent buffered reader.
+        # Bound only the write; an expired exchange must discard this socket.
+        expired = threading.Event()
+        def expire():
+            expired.set()
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        timer = threading.Timer(_SEND_TIMEOUT_SECONDS, expire)
+        timer.name = "mailkit-idle-send-deadline"
+        timer.daemon = True
+        timer.start()
+        try:
+            client.send(data)
+        finally:
+            timer.cancel()
+            timer.join()
+        if expired.is_set():
+            raise TimeoutError("IMAP IDLE write deadline exceeded")
+
+    reader = threading.Thread(target=read_responses, name="mailkit-idle-reader", daemon=True)
+    continuation = done = notified = False
+    idle_deadline = time.monotonic() + duration
+    deadline = min(idle_deadline, time.monotonic() + _RESPONSE_TIMEOUT_SECONDS)
+    try:
+        sock.settimeout(None)
+        send(tag + b" IDLE\r\n")
+        # Buffered socket readers cannot be resumed after a read timeout. The
+        # caller bounds the whole read (including trickling partial replies),
+        # and shuts down this dedicated socket on any incomplete exchange.
+        reader.start()
+        while True:
+            now = time.monotonic()
+            if stop.is_set():
+                deadline = min(deadline, now + 1.0)
+            ending = stop.is_set() or now >= deadline
+            if not done and (ending or (continuation and notified)):
+                if not continuation:
+                    raise TimeoutError("IMAP IDLE continuation deadline exceeded")
+                send(b"DONE\r\n")
+                done = True
+                deadline = now + 1.0 if stop.is_set() else time.monotonic() + _RESPONSE_TIMEOUT_SECONDS
+            if done and now >= deadline:
+                raise TimeoutError("IMAP IDLE completion deadline exceeded")
+            try:
+                item = responses.get(timeout=min(0.05, max(0, deadline - time.monotonic())))
+            except queue.Empty:
+                continue
+            if isinstance(item, Exception):
+                raise item
+            response, complete = item
+            if complete:
+                reader.join()
+                typ, _ = client._command_complete("IDLE", tag)
+                if typ != "OK" or not done:
+                    raise client.abort("IMAP IDLE did not complete after DONE")
+                return notified
+            if response is None:
+                if continuation:
+                    raise client.abort("unexpected IMAP IDLE continuation")
+                continuation = True
+                deadline = idle_deadline
+            else:
+                fields = response.upper().split(b" ", 3)
+                if len(fields) >= 3 and fields[0] == b"*" and fields[1].isdigit():
+                    notified |= fields[2] in (b"EXISTS", b"EXPUNGE", b"FETCH", b"RECENT")
+    except BaseException:
+        # Never return a failed/partially consumed exchange to NOOP or LOGOUT.
+        client.state = "LOGOUT"
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
             pass
-    return notified
+        if reader.ident is not None:
+            reader.join(timeout=1.0)
+        raise
+    finally:
+        sock.settimeout(original_timeout)
+        if client.state == "LOGOUT" and not reader.is_alive():
+            client.shutdown()
+

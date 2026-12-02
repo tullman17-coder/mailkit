@@ -6,14 +6,16 @@ import imaplib
 import smtplib
 import ssl
 import threading
-from email.utils import make_msgid
+from email import policy
+from email.parser import BytesParser
+
 from typing import Any
 
 from mailkit.auth.password import PasswordAuth
 from mailkit.auth.xoauth2 import XOAuth2Auth
-from mailkit.backoff import TokenBucket, retry
+from mailkit.backoff import TokenBucket
 from mailkit.config import AccountConfig
-from mailkit.errors import AuthError, NetworkError, NotFoundError
+from mailkit.errors import AuthError, NetworkError, NotFoundError, ConflictError, UsageError, explain_network_error
 from mailkit.folders import Mailbox, build_folder_map, parse_list_line
 from mailkit.imaputf7 import decode as utf7dec, encode as utf7enc
 from mailkit.logutil import get_logger
@@ -46,16 +48,22 @@ class ImapSmtpProvider(BaseProvider):
         self.folder_map = None
 
     def capabilities(self) -> set[str]:
-        caps = {"list", "read", "search", "move", "flags", "send", "idle"}
+        caps = {"list", "read", "search", "move", "flags", "send", "drafts", "idle"}
         return caps
 
     def connect(self) -> imaplib.IMAP4:
         with self._lock:
+            selected = self._selected
+            previous_validity = self._uidvalidity.get(selected)
             if self._imap is not None:
                 try:
                     self._imap.noop()
                     return self._imap
                 except Exception:
+                    try:
+                        self._imap.shutdown()
+                    except Exception:
+                        pass
                     self._imap = None
             host = self.account.imap.host
             port = self.account.imap.port
@@ -70,12 +78,18 @@ class ImapSmtpProvider(BaseProvider):
                     if self.account.imap.starttls:
                         client.starttls(ssl_context=_ssl_context())
             except Exception as exc:
-                raise NetworkError(f"IMAP connect failed for {self.account.id}: {exc}") from exc
+                raise NetworkError(explain_network_error(exc, host=host, account_id=self.account.id)) from exc
             try:
                 self._auth.prepare_imap(client, self.account, self.secrets)
-            except AuthError:
-                raise
             except Exception as exc:
+                try:
+                    client.shutdown()
+                except Exception:
+                    pass
+                if isinstance(exc, (AuthError, NetworkError)):
+                    raise
+                if isinstance(exc, (OSError, imaplib.IMAP4.abort)):
+                    raise NetworkError(explain_network_error(exc, host=host, account_id=self.account.id)) from exc
                 raise AuthError(f"IMAP auth failed for {self.account.id}: {exc}") from exc
             try:
                 client.enable("UTF8=ACCEPT")
@@ -87,6 +101,15 @@ class ImapSmtpProvider(BaseProvider):
                 except Exception as exc:
                     log.warning("could not persist secrets for %s: %s", self.account.id, exc)
             self._imap = client
+            if selected:
+                self._uidvalidity.clear()
+                try:
+                    validity = self._select_client(client, selected)
+                    if not previous_validity or validity != previous_validity:
+                        raise NetworkError("Mailbox UIDVALIDITY changed after reconnect; repeat the read")
+                except Exception:
+                    self.close()
+                    raise
             log.info("connected imap account=%s host=%s", self.account.id, host)
             return client
 
@@ -102,6 +125,7 @@ class ImapSmtpProvider(BaseProvider):
                         pass
                 self._imap = None
                 self._selected = None
+                self._uidvalidity.clear()
 
     def _client(self) -> imaplib.IMAP4:
         return self.connect()
@@ -113,20 +137,36 @@ class ImapSmtpProvider(BaseProvider):
         return f'"{enc}"'
 
     def _select(self, mailbox: str, *, readonly: bool = True) -> int:
-        client = self._client()
+        return self._select_client(self._client(), mailbox)
+
+    def _select_client(self, client, mailbox: str) -> int:
         name = mailbox or "INBOX"
-        typ, data = client.examine(self._quote(name)) if readonly else client.select(self._quote(name))
+        quoted = self._quote(name)
+        # Always SELECT. Some hosts (and some Python imaplib states) reject EXAMINE
+        # with "Unknown IMAP4 command: 'examine'". BODY.PEEK still avoids \Seen.
+        try:
+            typ, _data = client.select(quoted)
+        except Exception as exc:
+            raise NetworkError(f"Cannot open mailbox {name}: {exc}") from exc
         if typ != "OK":
             raise NotFoundError(f"Mailbox not found: {name}", details={"mailbox": name})
         uidvalidity = 0
         try:
-            status, sdata = client.status(self._quote(name), "(UIDVALIDITY)")
+            _, values = client.response("UIDVALIDITY")
+            if values and values[-1]:
+                uidvalidity = int(values[-1])
+        except (AttributeError, TypeError, ValueError):
+            pass
+        # SELECT is authoritative; STATUS is only a compatibility fallback.
+        try:
+            status, sdata = client.status(self._quote(name), "(UIDVALIDITY)") if not uidvalidity else ("NO", None)
             if status == "OK" and sdata and sdata[0]:
                 raw = sdata[0].decode() if isinstance(sdata[0], bytes) else str(sdata[0])
-                if "UIDVALIDITY" in raw:
-                    uidvalidity = int(raw.split("UIDVALIDITY")[1].strip(" ()"))
+                uidvalidity = _extract_int(raw, "UIDVALIDITY") or 0
         except Exception:
             pass
+        if uidvalidity <= 0:
+            raise NetworkError("Cannot establish mailbox UIDVALIDITY; refusing UID operations")
         self._uidvalidity[name] = uidvalidity
         self._selected = name
         return uidvalidity
@@ -137,7 +177,7 @@ class ImapSmtpProvider(BaseProvider):
         boxes: list[Mailbox] = []
         for cmd in ("list", "lsub"):
             try:
-                typ, data = getattr(client, cmd)("", "*")
+                typ, data = getattr(client, cmd)('""', "*")
             except Exception:
                 continue
             if typ != "OK" or not data:
@@ -180,7 +220,7 @@ class ImapSmtpProvider(BaseProvider):
             return []
         uidvalidity = self._uidvalidity.get(mailbox) or self._select(mailbox, readonly=peek)
         client = self._client()
-        spec = "(FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER] BODYSTRUCTURE)" if peek else "(FLAGS RFC822.SIZE INTERNALDATE RFC822)"
+        spec = "(FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER])" if peek else "(FLAGS RFC822.SIZE INTERNALDATE RFC822)"
         messages: list[Message] = []
         # Fetch in chunks to stay polite
         for i in range(0, len(uids), 50):
@@ -308,6 +348,43 @@ class ImapSmtpProvider(BaseProvider):
             return self._search_uids(mailbox, ["UID", f"{int(since_uid) + 1}:*"])
         return self._search_uids(mailbox, ["ALL"])
 
+    def save_draft(self, raw: bytes, *, lookup_only: bool = False) -> dict:
+        """APPEND to this account's actual Drafts folder, then read the exact message back."""
+        message = BytesParser(policy=policy.default).parsebytes(raw)
+        mid = str(message.get("Message-ID") or "")
+        if not mid or any(c in mid for c in '\r\n"\\'):
+            raise UsageError("Draft requires a valid Message-ID")
+        with self._lock:
+            boxes = self.list_mailboxes()
+            box = next((b for b in boxes if b.role == "drafts" and b.selectable), None)
+            if box is None:
+                raise NotFoundError("No Drafts folder found; configure the account's drafts folder")
+            found = self._search_uids(box.name, ["HEADER", "Message-ID", f'"{mid}"'])
+            existed = bool(found)
+            if not found:
+                if lookup_only:
+                    raise ConflictError("Prior draft is missing or its creation was uncertain; inspect Drafts/Sent before creating another")
+                self.rate.consume()
+                client = self._client()
+                utf8 = getattr(client, "utf8_enabled", False)
+                try:
+                    # MIME headers are RFC5322 encoded. Porkbun stores imaplib's UTF8(...) wrapper verbatim.
+                    client.utf8_enabled = False
+                    typ, _ = client.append(self._quote(box.name), r"(\Draft)", None, raw)
+                finally:
+                    client.utf8_enabled = utf8
+                if typ != "OK":
+                    raise NetworkError("IMAP did not accept draft; inspect Drafts before retrying", details={"message_id": mid})
+                found = self._search_uids(box.name, ["HEADER", "Message-ID", f'"{mid}"'])
+            if not found:
+                raise NetworkError("Draft APPEND outcome uncertain; readback failed, do not blindly retry", details={"message_id": mid})
+            draft = self.get_message(box.name, str(found[-1]), peek=True)
+            if draft.message_id != mid.strip("<>") or not draft.draft:
+                raise NetworkError("Draft verification failed; inspect the mailbox before retrying")
+            return {"id": draft.id, "account_id": self.account.id, "mailbox": box.name,
+                    "uid": draft.uid, "message_id": draft.message_id, "subject": draft.subject,
+                    "to": [a.address for a in draft.to], "draft": True, "existing": existed}
+
     def send(self, from_addr: str, to: list[str], raw: bytes) -> str:
         host = self.account.smtp.host
         if not host:
@@ -315,7 +392,6 @@ class ImapSmtpProvider(BaseProvider):
         port = self.account.smtp.port
         timeout = self.account.smtp.timeout
 
-        @retry(times=3, retry_on=(OSError, smtplib.SMTPException, NetworkError))
         def _send() -> None:
             if self.account.smtp.tls:
                 smtp: smtplib.SMTP = smtplib.SMTP_SSL(host, port, timeout=timeout, context=_ssl_context())
@@ -327,7 +403,10 @@ class ImapSmtpProvider(BaseProvider):
                     smtp.starttls(context=_ssl_context())
                     smtp.ehlo()
                 self._auth.prepare_smtp(smtp, self.account, self.secrets)
-                smtp.sendmail(from_addr, to, raw)
+                refused = smtp.sendmail(from_addr, to, raw)
+                if refused:
+                    raise NetworkError("SMTP refused some recipients; others may already have received it. Do not resend blindly",
+                                       details={"refused": list(refused), "message_id": str(BytesParser(policy=policy.default).parsebytes(raw)["Message-ID"])})
             finally:
                 try:
                     smtp.quit()
@@ -335,22 +414,33 @@ class ImapSmtpProvider(BaseProvider):
                     smtp.close()
 
         self.rate.consume()
-        _send()
-        return make_msgid()
+        try:
+            _send()
+        except (OSError, smtplib.SMTPException) as exc:
+            raise NetworkError("SMTP outcome may be uncertain; inspect Sent before retrying",
+                               details={"message_id": str(BytesParser(policy=policy.default).parsebytes(raw)["Message-ID"])}) from exc
+        return str(BytesParser(policy=policy.default).parsebytes(raw)["Message-ID"])
 
     def open_idle_client(self) -> imaplib.IMAP4:
         """Dedicated IMAP connection for IDLE so command traffic is not blocked."""
         host = self.account.imap.host
         port = self.account.imap.port
         timeout = None  # IDLE must not use a short socket timeout
-        if self.account.imap.tls:
-            client: imaplib.IMAP4 = imaplib.IMAP4_SSL(host, port, ssl_context=_ssl_context(), timeout=timeout)
-        else:
-            client = imaplib.IMAP4(host, port, timeout=timeout)
-            if self.account.imap.starttls:
-                client.starttls(ssl_context=_ssl_context())
-        self._auth.prepare_imap(client, self.account, self.secrets)
-        return client
+        if not host:
+            raise NetworkError(f"Account {self.account.id} has no IMAP host")
+        try:
+            if self.account.imap.tls:
+                client: imaplib.IMAP4 = imaplib.IMAP4_SSL(host, port, ssl_context=_ssl_context(), timeout=timeout)
+            else:
+                client = imaplib.IMAP4(host, port, timeout=timeout)
+                if self.account.imap.starttls:
+                    client.starttls(ssl_context=_ssl_context())
+            self._auth.prepare_imap(client, self.account, self.secrets)
+            return client
+        except NetworkError:
+            raise
+        except Exception as exc:
+            raise NetworkError(explain_network_error(exc, host=host, account_id=self.account.id)) from exc
 
 
 class ImapSmtpPlugin:
@@ -374,6 +464,13 @@ def _flag_token(flag: str) -> str:
     return "\\" + token if not flag.startswith("$") else flag
 
 
+def _imap_string(value) -> str:
+    value = str(value)
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise UsageError("IMAP search values cannot contain control characters")
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
 def _imap_criteria(query: dict[str, Any]) -> list[str]:
     crit: list[str] = []
     if query.get("unread"):
@@ -385,13 +482,13 @@ def _imap_criteria(query: dict[str, Any]) -> list[str]:
     if query.get("before"):
         crit.extend(["BEFORE", _imap_date(query["before"])])
     if query.get("from_"):
-        crit.extend(["FROM", str(query["from_"])])
+        crit.extend(["FROM", _imap_string(query["from_"])])
     if query.get("to"):
-        crit.extend(["TO", str(query["to"])])
+        crit.extend(["TO", _imap_string(query["to"])])
     if query.get("subject"):
-        crit.extend(["SUBJECT", str(query["subject"])])
+        crit.extend(["SUBJECT", _imap_string(query["subject"])])
     if query.get("text"):
-        crit.extend(["TEXT", str(query["text"])])
+        crit.extend(["TEXT", _imap_string(query["text"])])
     if query.get("uid"):
         crit.extend(["UID", str(query["uid"])])
     return crit or ["ALL"]

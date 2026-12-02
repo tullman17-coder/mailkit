@@ -121,7 +121,7 @@ def parse_list_line(line: str | bytes) -> Mailbox | None:
         name = rest
     selectable = "\\Noselect" not in attrs and "\\NonExistent" not in attrs
     special = [a for a in attrs if a.lower() in SPECIAL_USE or a.lower().startswith("\\")]
-    role = role_from_attrs(name, attrs)
+    role = role_from_attrs(name.replace(delim, "/") if delim else name, attrs)
     return Mailbox(
         name=name or "INBOX",
         role=role,

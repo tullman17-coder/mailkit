@@ -47,3 +47,43 @@ def test_srv_custom_domain():
 
 def test_domain_of():
     assert domain_of("Name <a.b@Host.COM>") == "host.com"
+
+
+def test_porkbun_mx_uses_public_imap():
+    spec = discover(
+        "tom@custom-corp.test",
+        mx_resolver=lambda _d: [(10, "fwd1.porkbun.com"), (20, "fwd2.porkbun.com")],
+        srv_resolver=lambda _n: [],
+    )
+    assert spec.imap_host == "imap.porkbun.com"
+    assert spec.smtp_host == "smtp.porkbun.com"
+    assert spec.imap_port == 993
+    assert spec.smtp_port == 587
+    assert spec.smtp_starttls is True
+    assert spec.source == "mx"
+    assert any("porkbun" in n.lower() for n in spec.notes)
+
+
+def test_namecheap_private_email_mx():
+    spec = discover(
+        "me@shop.test",
+        mx_resolver=lambda _d: [(10, "mx1.privateemail.com"), (10, "mx2.privateemail.com")],
+        srv_resolver=lambda _n: [],
+    )
+    assert spec.imap_host == "mail.privateemail.com"
+    assert spec.smtp_host == "mail.privateemail.com"
+    assert spec.smtp_tls is True
+
+
+def test_explain_nodename_error():
+    from mailkit.errors import explain_network_error
+
+    class Fake(Exception):
+        errno = 8
+
+        def __str__(self):
+            return "[Errno 8] nodename nor servname provided, or not known"
+
+    text = explain_network_error(Fake(), host="imap.zermobrands.com", account_id="tom")
+    assert "Can't find imap.zermobrands.com" in text
+    assert "imap.porkbun.com" in text or "public IMAP" in text

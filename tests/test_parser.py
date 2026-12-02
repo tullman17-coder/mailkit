@@ -32,6 +32,17 @@ def test_parse_sample_eml():
     assert msg.id.startswith("msg_")
 
 
+def test_parse_html_only_message():
+    raw = (
+        b"From: a@b.com\r\nTo: c@d.com\r\nSubject: Hello\r\nMIME-Version: 1.0\r\n"
+        b"Content-Type: text/html; charset=utf-8\r\n\r\n"
+        b"<html><body><h1>Hi</h1><p>Invoice</p></body></html>\r\n"
+    )
+    msg = parse_rfc822(raw, account_id="work", provider_id="imap", mailbox="INBOX", uid=2)
+    assert msg.body_html and "<h1>Hi</h1>" in msg.body_html
+    assert "Invoice" in msg.snippet
+
+
 def test_parse_flags_from_imap_meta():
     flags = parse_flags(b"1 (UID 17 FLAGS (\\Seen \\Flagged) RFC822.SIZE 120)")
     assert "Seen" in flags or "seen" in [f.lower() for f in flags]
