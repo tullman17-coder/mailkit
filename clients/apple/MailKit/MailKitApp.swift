@@ -11,6 +11,15 @@ struct MailKitApp: App {
     }
 
     var body: some Scene {
+        #if os(macOS)
+        // Open roomy enough for the folder sidebar, account tabs, and a readable list without resizing.
+        mailWindow.defaultSize(width: 1180, height: 780)
+        #else
+        mailWindow
+        #endif
+    }
+
+    private var mailWindow: some Scene {
         WindowGroup {
             MailRootView()
                 .environment(store)

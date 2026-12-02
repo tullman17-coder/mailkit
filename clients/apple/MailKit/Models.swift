@@ -36,10 +36,50 @@ struct MailFolder: Decodable, Identifiable, Hashable {
         }
     }
 
+    /// The folder's own name without provider namespaces, for display only. API calls always use `name`.
+    var plainName: String {
+        for prefix in ["[Gmail]/", "[Google Mail]/", "INBOX.", "INBOX/"] where name.count > prefix.count && name.hasPrefix(prefix) {
+            return String(name.dropFirst(prefix.count))
+        }
+        return name
+    }
+
+    /// Accounts often hold several folders with one role (Gmail's `[Gmail]/Trash` plus an imported `Trash`).
+    /// Only the provider's own folder per role is presented as Inbox/Spam/Deleted/…; the rest are listed under
+    /// their real names with the custom folders, so no two entries share a title.
+    private static func primaryIDs(_ folders: [MailFolder]) -> Set<String> {
+        func key(_ folder: MailFolder) -> (Int, Int, Int, String) {
+            let system = folder.name.hasPrefix("[Gmail]/") || folder.name.hasPrefix("[Google Mail]/") ? 0 : 1
+            return (system, folder.name.filter { $0 == "/" || $0 == "." }.count, folder.name.count, folder.name)
+        }
+        var best: [String: MailFolder] = [:]
+        for folder in folders where folder.railRank < 7 {
+            if let current = best[folder.role], key(current) <= key(folder) { continue }
+            best[folder.role] = folder
+        }
+        return Set(best.values.map(\.id))
+    }
+
+    /// Display titles keyed by folder ID.
+    static func titles(_ folders: [MailFolder]) -> [String: String] {
+        let primary = primaryIDs(folders)
+        var titles = Dictionary(folders.map { ($0.id, primary.contains($0.id) ? $0.railTitle : $0.plainName) }) { first, _ in first }
+        // A shortened name that collides with another entry falls back to the full server name.
+        let counts = Dictionary(grouping: titles.values) { $0.lowercased() }.mapValues(\.count)
+        for folder in folders where !primary.contains(folder.id) && counts[(titles[folder.id] ?? "").lowercased(), default: 0] > 1 {
+            titles[folder.id] = folder.name
+        }
+        return titles
+    }
+
     static func railOrdered(_ folders: [MailFolder]) -> [MailFolder] {
-        folders.sorted {
-            if $0.railRank != $1.railRank { return $0.railRank < $1.railRank }
-            return $0.railTitle.localizedStandardCompare($1.railTitle) == .orderedAscending
+        let primary = primaryIDs(folders)
+        let titles = titles(folders)
+        func rank(_ folder: MailFolder) -> Int { primary.contains(folder.id) ? folder.railRank : 7 }
+        return folders.sorted {
+            if rank($0) != rank($1) { return rank($0) < rank($1) }
+            let order = (titles[$0.id] ?? $0.name).localizedStandardCompare(titles[$1.id] ?? $1.name)
+            return order == .orderedSame ? $0.name < $1.name : order == .orderedAscending
         }
     }
 }
@@ -79,6 +119,12 @@ struct MailMessage: Decodable, Identifiable, Hashable {
     var renderableHTML: String? {
         guard let bodyHTML, !bodyHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return bodyHTML
+    }
+
+    /// Whether the HTML references images on the web (blocked until the person chooses to load them).
+    var hasRemoteImages: Bool {
+        guard let html = renderableHTML else { return false }
+        return html.range(of: #"(?i)(\bsrc|\bbackground)\s*=\s*["']?\s*https?:|url\(\s*["']?\s*https?:"#, options: .regularExpression) != nil
     }
 }
 

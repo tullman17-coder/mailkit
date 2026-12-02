@@ -65,6 +65,7 @@ struct MailRootView: View {
             MacMessagePane(draft: $draft, addingAccount: $addingAccount, showingSettings: $showingSettings)
         }
         .navigationSplitViewStyle(.prominentDetail)
+        .frame(minWidth: 760, minHeight: 480)
         #else
         NavigationSplitView(preferredCompactColumn: $preferredCompactColumn) {
             mailboxSidebar
@@ -77,7 +78,8 @@ struct MailRootView: View {
     }
 
     private var mailboxSidebar: some View {
-        List(selection: Binding(get: { store.selectedFolder?.id }, set: { id in
+        let titles = MailFolder.titles(store.mailboxes)
+        return List(selection: Binding(get: { store.selectedFolder?.id }, set: { id in
             if let folder = store.mailboxes.first(where: { $0.id == id }) {
                 preferredCompactColumn = .content
                 store.perform { try await store.selectFolder(folder) }
@@ -87,12 +89,15 @@ struct MailRootView: View {
                 ForEach(MailFolder.railOrdered(store.mailboxes.filter(\.selectable))) { folder in
                     NavigationLink(value: folder.id) {
                         HStack {
-                            Label(folder.railTitle, systemImage: folderIcon(folder.role))
+                            Label(titles[folder.id] ?? folder.railTitle, systemImage: folderIcon(folder.role))
                             Spacer()
                             if let unseen = folder.unseen, unseen > 0 {
                                 Text(unseen.formatted()).font(.caption).foregroundStyle(.secondary)
                             }
                         }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Mailbox: \(titles[folder.id] ?? folder.railTitle)")
+                        .accessibilityValue(folder.unseen.flatMap { $0 > 0 ? "\($0) unread" : nil } ?? "")
                     }.disabled(store.busy)
                 }
             }
@@ -187,6 +192,7 @@ private struct MessageListView: View {
                         }
                     }
                     .padding(.vertical, 4)
+                    .accessibilityElement(children: .ignore)
                     .accessibilityLabel("\(message.unread ? "Unread. " : "")\(message.flagged ? "Flagged. " : "")\(message.from.map(\.display).joined(separator: ", ")). \(message.subject). \(message.displayDate). \(message.snippet)")
                 }
                 .swipeActions(edge: .trailing) {
@@ -215,18 +221,18 @@ private struct MessageListView: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             MailboxRails(addingAccount: $addingAccount, sortOrder: $sortOrder)
         }
-        .navigationTitle(store.selectedFolder?.name ?? "Messages")
+        .navigationTitle(store.selectedFolder.map { MailFolder.titles(store.mailboxes)[$0.id] ?? $0.railTitle } ?? "Messages")
         .searchable(text: $store.searchText, prompt: "Search this mailbox")
         .onSubmit(of: .search) { store.perform { try await store.loadMessages() } }
         .onChange(of: store.searchText) { _, value in
             if value.isEmpty, store.selectedFolder != nil { store.perform { try await store.loadMessages() } }
         }
         .refreshable {
-            do { try await store.loadMessages() } catch { store.error = error.localizedDescription }
+            do { try await store.refresh() } catch { store.error = error.localizedDescription }
         }
         .toolbar {
             ToolbarItem {
-                Button("Refresh", systemImage: "arrow.clockwise") { store.perform { try await store.loadMessages() } }
+                Button("Refresh", systemImage: "arrow.clockwise") { store.perform { try await store.refresh() } }
                     .disabled(store.busy || store.selectedFolder == nil)
             }
             ToolbarItem {
@@ -269,6 +275,7 @@ private struct MailboxRails: View {
             if store.selectedAccount != nil {
                 Divider()
                 ScrollView(.horizontal, showsIndicators: false) {
+                    let titles = MailFolder.titles(store.mailboxes)
                     HStack(spacing: 6) {
                         ForEach(MailFolder.railOrdered(store.mailboxes)) { folder in
                             let selected = store.selectedFolder?.id == folder.id
@@ -281,7 +288,7 @@ private struct MailboxRails: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: folderIcon(folder.role))
-                                    Text(folder.railTitle).lineLimit(1)
+                                    Text(titles[folder.id] ?? folder.railTitle).lineLimit(1)
                                     if let unseen = folder.unseen, unseen > 0 {
                                         Text(unseen.formatted()).font(.caption.weight(.semibold))
                                     }
@@ -292,7 +299,7 @@ private struct MailboxRails: View {
                                 .background(selected ? Color.accentColor.opacity(0.14) : .clear, in: Capsule())
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Mailbox: \(folder.railTitle)")
+                            .accessibilityLabel("Mailbox: \(titles[folder.id] ?? folder.railTitle)")
                             .accessibilityValue(status)
                         }
                         if store.mailboxes.isEmpty && store.busy { ProgressView().frame(minHeight: 44) }
@@ -374,6 +381,7 @@ private struct MessageDetailView: View {
     @Environment(MailStore.self) private var store
     let message: MailMessage
     @Binding var draft: ComposeDraft?
+    @State private var showRemoteImages = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -392,9 +400,20 @@ private struct MessageDetailView: View {
             }
             .textSelection(.enabled)
             .padding()
+            if message.hasRemoteImages && !showRemoteImages {
+                HStack {
+                    Label("Images from the sender are hidden to protect your privacy.", systemImage: "photo")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Button("Load images") { showRemoteImages = true }
+                        .font(.caption)
+                        .accessibilityHint("Downloads this message’s images. The sender can see that it was opened.")
+                }
+                .padding(.horizontal).padding(.bottom, 8)
+            }
             Divider()
             if let html = message.renderableHTML {
-                SafeMailHTML(html: html)
+                SafeMailHTML(html: html, allowRemoteImages: showRemoteImages)
             } else if let text = message.bodyText, !text.isEmpty {
                 ScrollView {
                     Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding()
@@ -404,6 +423,7 @@ private struct MessageDetailView: View {
             }
         }
         .navigationTitle("Message")
+        .onChange(of: message.id) { _, _ in showRemoteImages = false }
         .toolbar {
             ToolbarItemGroup {
                 Button("Reply", systemImage: "arrowshape.turn.up.left") {
@@ -423,8 +443,9 @@ private struct MessageDetailView: View {
                         }.disabled(message.mailbox == archive.name)
                     }
                     Menu("Move to mailbox", systemImage: "folder") {
-                        ForEach(store.mailboxes.filter { $0.selectable && $0.name != message.mailbox }) { folder in
-                            Button(folder.name) { store.perform { try await store.mutateMessage(message, action: "move", mailbox: folder.name) } }
+                        let titles = MailFolder.titles(store.mailboxes)
+                        ForEach(MailFolder.railOrdered(store.mailboxes.filter { $0.selectable && $0.name != message.mailbox })) { folder in
+                            Button(titles[folder.id] ?? folder.railTitle) { store.perform { try await store.mutateMessage(message, action: "move", mailbox: folder.name) } }
                         }
                     }
                 } label: { Label("Message actions", systemImage: "ellipsis.circle") }
@@ -785,10 +806,12 @@ private extension View {
     }
 }
 
-// Email HTML is untrusted: disable scripts, remote content, storage, forms, and embedded navigation.
+// Email HTML is untrusted: disable scripts, storage, forms, and embedded navigation. Remote content stays
+// blocked unless the person chooses to load this message's images, which then allows HTTPS images only.
 @MainActor
 private struct SafeMailHTML {
     let html: String
+    var allowRemoteImages = false
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -804,11 +827,13 @@ private struct SafeMailHTML {
     }
 
     private func update(_ view: WKWebView, coordinator: Coordinator) {
-        guard coordinator.loadedHTML != html else { return }
-        coordinator.loadedHTML = html
+        let key = "\(allowRemoteImages)|\(html)"
+        guard coordinator.loadedHTML != key else { return }
+        coordinator.loadedHTML = key
+        let images = allowRemoteImages ? "data: https:" : "data:"
         view.loadHTMLString("""
         <!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
-        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src \(images); font-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
         <style>html,body{margin:0;padding:0;max-width:100%;overflow-wrap:anywhere}img,table{max-width:100%!important}img{height:auto!important}pre{white-space:pre-wrap}</style></head><body>\(html)</body></html>
         """, baseURL: nil)
     }

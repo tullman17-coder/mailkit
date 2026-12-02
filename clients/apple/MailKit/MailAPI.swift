@@ -58,17 +58,48 @@ struct AccountConnectionTest: Decodable {
 }
 private struct SavedConnection: Codable { let url, token: String }
 
+/// The last account tab and mailbox, so a cold launch reopens the same place. Holds identifiers only, never mail.
+enum LastLocation {
+    private static let accountKey = "mailkit.lastAccount", folderKey = "mailkit.lastFolder"
+    static func read(_ defaults: UserDefaults = .standard) -> (account: String?, folder: String?) {
+        (defaults.string(forKey: accountKey), defaults.string(forKey: folderKey))
+    }
+    static func save(account: String, folder: String?, _ defaults: UserDefaults = .standard) {
+        defaults.set(account, forKey: accountKey)
+        if let folder { defaults.set(folder, forKey: folderKey) } else { defaults.removeObject(forKey: folderKey) }
+    }
+    static func clear(_ defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: accountKey); defaults.removeObject(forKey: folderKey)
+    }
+}
+
 @MainActor
 private enum ConnectionKeychain {
     static let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: "org.zermo.mailkit.connection", kSecAttrAccount as String: "engine"]
+    #if DEBUG
+    /// Debug verification launches only; never compiled into Release or TestFlight builds. When both
+    /// variables are set, the session comes from the environment and the Keychain is neither read nor written.
+    static var verification: SavedConnection? {
+        let env = ProcessInfo.processInfo.environment
+        guard let url = env["MAILKIT_VERIFY_ENGINE_URL"], let token = env["MAILKIT_VERIFY_ENGINE_TOKEN"] else { return nil }
+        return SavedConnection(url: url, token: token)
+    }
+    #endif
+
     static func read() -> SavedConnection? {
+        #if DEBUG
+        if let verification { return verification }
+        #endif
         var value: CFTypeRef?
         let status = SecItemCopyMatching((query.merging([kSecReturnData as String: true]) { _, new in new }) as CFDictionary, &value)
         guard status == errSecSuccess, let data = value as? Data else { return nil }
         return try? JSONDecoder().decode(SavedConnection.self, from: data)
     }
     static func save(_ connection: SavedConnection) throws {
+        #if DEBUG
+        if verification != nil { return }
+        #endif
         let data = try JSONEncoder().encode(connection)
         #if os(iOS)
         let accessibility = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -81,6 +112,9 @@ private enum ConnectionKeychain {
         guard status == errSecSuccess else { throw MailError(message: "Could not save the connection in Keychain (\(status)).") }
     }
     static func delete() throws {
+        #if DEBUG
+        if verification != nil { return }
+        #endif
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw MailError(message: "Could not remove the connection from Keychain (\(status)).") }
     }
@@ -201,13 +235,21 @@ final class MailStore {
         mailboxes = []; messages = []; selectedAccount = nil; selectedFolder = nil; selectedMessage = nil
         isConnected = true
         error = nil
-        if let account = accounts.first {
-            try await selectAccount(account)
+        // Reopen where the person left off: last account tab and mailbox, else the first account's Inbox.
+        let last = LastLocation.read()
+        if let account = accounts.first(where: { $0.id == last.account }) ?? accounts.first {
+            try await selectAccount(account, preferredFolder: account.id == last.account ? last.folder : nil)
         }
     }
 
+    /// Launch and foreground entry point. A cold launch connects; an existing session refreshes in place
+    /// so returning to the app never resets the open account, mailbox, search, or message.
     func reconnectSavedEngine() {
         guard !busy, !engineURL.isEmpty, !apiToken.isEmpty else { return }
+        if isConnected, api != nil {
+            perform { try await self.refresh() }
+            return
+        }
         let savedURL = engineURL
         let savedToken = apiToken
         perform {
@@ -221,6 +263,32 @@ final class MailStore {
         }
     }
 
+    /// Reload accounts, folders, and the visible list while keeping the current selection when it still exists.
+    /// A failure leaves the session and the loaded mail on screen and reports the error.
+    func refresh() async throws {
+        let stamp = generation
+        let rows: [MailAccount] = try await client().request(["accounts"])
+        guard stamp == generation else { return }
+        accounts = rows
+        guard let current = selectedAccount, let account = rows.first(where: { $0.id == current.id }) else {
+            if let first = rows.first { try await selectAccount(first) }
+            else { selectedAccount = nil; selectedFolder = nil; selectedMessage = nil; mailboxes = []; messages = [] }
+            return
+        }
+        selectedAccount = account
+        let folders: [MailFolder] = try await client().request(["mailboxes"], query: ["account": account.id])
+        guard stamp == generation, selectedAccount?.id == account.id else { return }
+        mailboxes = folders.filter(\.selectable)
+        if let open = selectedFolder, let folder = mailboxes.first(where: { $0.id == open.id }) {
+            selectedFolder = folder
+            try await loadMessages()
+        } else if let folder = mailboxes.first(where: { $0.role == "inbox" }) ?? MailFolder.railOrdered(mailboxes).first {
+            try await selectFolder(folder)
+        } else {
+            selectedFolder = nil; selectedMessage = nil; messages = []
+        }
+    }
+
     func disconnect() {
         do { try ConnectionKeychain.delete() }
         catch { self.error = error.localizedDescription; return }
@@ -229,6 +297,7 @@ final class MailStore {
         #endif
         generation = UUID()
         webAuth.cancel()
+        LastLocation.clear()
         api = nil; apiToken = ""; isConnected = false
         accounts = []; mailboxes = []; messages = []
         selectedAccount = nil; selectedFolder = nil; selectedMessage = nil
@@ -241,21 +310,25 @@ final class MailStore {
         accounts = rows
     }
 
-    func selectAccount(_ account: MailAccount) async throws {
+    func selectAccount(_ account: MailAccount, preferredFolder: String? = nil) async throws {
         let stamp = generation
         messageRequest = UUID()
         selectedAccount = account; selectedFolder = nil; selectedMessage = nil
         mailboxes = []; messages = []; searchText = ""
+        LastLocation.save(account: account.id, folder: nil)
         let rows: [MailFolder] = try await client().request(["mailboxes"], query: ["account": account.id])
         guard stamp == generation, selectedAccount?.id == account.id else { return }
         let folders = rows.filter(\.selectable)
         mailboxes = folders
-        guard let folder = folders.first(where: { $0.role == "inbox" }) ?? MailFolder.railOrdered(folders).first else { return }
+        guard let folder = folders.first(where: { $0.name == preferredFolder })
+                ?? folders.first(where: { $0.role == "inbox" })
+                ?? MailFolder.railOrdered(folders).first else { return }
         try await selectFolder(folder)
     }
 
     func selectFolder(_ folder: MailFolder) async throws {
         selectedFolder = folder; selectedMessage = nil; messages = []; searchText = ""
+        if let account = selectedAccount { LastLocation.save(account: account.id, folder: folder.name) }
         try await loadMessages()
     }
 
