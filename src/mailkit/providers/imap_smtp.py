@@ -430,6 +430,36 @@ class ImapSmtpProvider(BaseProvider):
                                details={"message_id": str(BytesParser(policy=policy.default).parsebytes(raw)["Message-ID"])}) from exc
         return str(BytesParser(policy=policy.default).parsebytes(raw)["Message-ID"])
 
+    def check_smtp(self) -> None:
+        """Log in to the SMTP server and disconnect without sending anything."""
+        host = self.account.smtp.host
+        if not host:
+            raise UsageError("An SMTP server host is required")
+        port, timeout = self.account.smtp.port, self.account.smtp.timeout
+        try:
+            if self.account.smtp.tls:
+                smtp: smtplib.SMTP = smtplib.SMTP_SSL(host, port, timeout=timeout, context=_ssl_context())
+            else:
+                smtp = smtplib.SMTP(host, port, timeout=timeout)
+        except OSError as exc:
+            raise NetworkError(explain_network_error(exc, host=host, account_id=self.account.id)) from exc
+        try:
+            smtp.ehlo()
+            if self.account.smtp.starttls and not self.account.smtp.tls:
+                smtp.starttls(context=_ssl_context())
+                smtp.ehlo()
+            try:
+                self._auth.prepare_smtp(smtp, self.account, self.secrets)
+            except smtplib.SMTPAuthenticationError as exc:
+                raise AuthError(f"SMTP login failed for {self.account.address}: the server rejected the username or password") from exc
+        except smtplib.SMTPException as exc:
+            raise NetworkError(f"SMTP check failed for {host}: {exc}") from exc
+        finally:
+            try:
+                smtp.quit()
+            except Exception:
+                smtp.close()
+
     def open_idle_client(self) -> imaplib.IMAP4:
         """Dedicated IMAP connection for IDLE so command traffic is not blocked."""
         host = self.account.imap.host

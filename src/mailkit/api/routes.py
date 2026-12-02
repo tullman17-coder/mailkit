@@ -176,11 +176,57 @@ def _begin_oauth(app: App, acc: AccountConfig, secrets: dict, *, open_browser: b
     return session
 
 
+def _reject_duplicate_address(app: App, acc) -> None:
+    from mailkit.errors import ConflictError
+    if any(a.address.casefold() == acc.address.casefold() for a in app.runtime.config.accounts.values()):
+        raise ConflictError(f"{acc.address} is already added")
+
+
+def _unique_account_id(app: App, acc) -> str:
+    """Account ids default to the address's local part; add the domain, then a number, when that is taken."""
+    taken = app.runtime.config.accounts
+    if acc.id not in taken:
+        return acc.id
+    domain = acc.address.rsplit("@", 1)[-1].split(".")[0].lower()
+    candidate = f"{acc.id}-{domain}" if domain else acc.id
+    n = 2
+    while candidate in taken:
+        candidate, n = f"{acc.id}-{domain}-{n}", n + 1
+    return candidate
+
+
+def _validate_account(app: App, body: dict) -> dict:
+    """Check a new password account's IMAP and SMTP logins without saving anything."""
+    acc = _account_from_body(body)
+    _reject_duplicate_address(app, acc)
+    if acc.auth in {"oauth2", "xoauth2"}:
+        raise UsageError("OAuth accounts are checked during sign-in")
+    if not acc.imap.host or not acc.smtp.host:
+        raise UsageError("Both IMAP and SMTP server hosts are required")
+    if not body.get("password"):
+        raise UsageError("A password or app password is required")
+    secrets = {k: body[k] for k in ("password", "username") if body.get(k)}
+    plugin = app.runtime.plugins.provider_for(acc)
+    if not plugin:
+        raise UsageError("Unsupported mail provider")
+    provider = plugin.create(acc, secrets, store=None)
+    try:
+        provider.connect()
+        boxes = provider.list_mailboxes()
+    finally:
+        provider.close()
+    provider.check_smtp()
+    return {"ok": True, "imap": True, "smtp": True, "mailboxes": len(boxes)}
+
+
 def _add_account(app: App, body: dict):
     from mailkit.errors import ConflictError
     from mailkit.oauth_flow import resolve_client_id, resolve_client_secret
 
     acc = _account_from_body(body)
+    _reject_duplicate_address(app, acc)
+    if not body.get("id"):
+        acc.id = _unique_account_id(app, acc)
     if acc.id in app.runtime.config.accounts:
         raise ConflictError(f"Account {acc.id} already exists")
     if not acc.imap.host:
@@ -285,6 +331,8 @@ def _accounts(app: App, method: str, rest: list[str], qs: dict, body: dict):
         return ok([_account_view(a, app) for a in app.runtime.config.accounts.values()])
     if method == "POST" and not rest:
         return _add_account(app, body)
+    if method == "POST" and rest == ["validate"]:
+        return ok(_validate_account(app, body))
     if not rest:
         raise UsageError("Missing account id")
     account_id = unquote(rest[0])
