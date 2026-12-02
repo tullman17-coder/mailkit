@@ -6,6 +6,7 @@ import json
 import hashlib
 import hmac
 import threading
+import time
 from typing import Any
 from urllib.parse import unquote
 
@@ -293,6 +294,7 @@ def _accounts(app: App, method: str, rest: list[str], qs: dict, body: dict):
     if method == "GET" and len(rest) == 1:
         return ok(_account_view(acc, app))
     if method == "DELETE" and len(rest) == 1:
+        app.runtime.drop_session(account_id)
         app.supervisor.stop_account(account_id)
         app.runtime.config.accounts.pop(account_id, None)
         save_config(app.runtime.config, app.runtime.root)
@@ -300,6 +302,7 @@ def _accounts(app: App, method: str, rest: list[str], qs: dict, body: dict):
         getattr(app, "oauth_sessions", {}).pop(account_id, None)
         return ok({"removed": account_id})
     if method in {"PATCH", "PUT"} and len(rest) == 1:
+        app.runtime.drop_session(account_id)
         return _update_account(app, acc, body)
     if rest[1:] == ["oauth"] and method == "GET":
         session = getattr(app, "oauth_sessions", {}).get(account_id)
@@ -327,8 +330,8 @@ def _accounts(app: App, method: str, rest: list[str], qs: dict, body: dict):
         provider.close()
         return ok({"ok": True, "mailboxes": [b.name for b in boxes]})
     if rest[1:] == ["mailboxes"] and method == "GET":
-        provider, _, _ = app.runtime.provider_for(account_id)
-        boxes = provider.list_mailboxes()
+        with app.runtime.session(account_id) as provider:
+            boxes = _fresh_boxes(provider)
         return ok([b.__dict__ if hasattr(b, "__dict__") else b for b in boxes])
     raise NotFoundError("Unknown accounts route")
 
@@ -385,11 +388,27 @@ def _account_from_body(body: dict) -> AccountConfig:
     )
 
 
+FOLDER_LIST_TTL = 120.0
+
+
+def _fresh_boxes(provider):
+    boxes = provider.list_mailboxes()
+    provider._boxes_cache = (time.monotonic(), boxes)
+    return boxes
+
+
+def _recent_boxes(provider):
+    cached = getattr(provider, "_boxes_cache", None)
+    if cached and time.monotonic() - cached[0] < FOLDER_LIST_TTL:
+        return cached[1]
+    return _fresh_boxes(provider)
+
+
 def _mailboxes(app: App, method: str, rest: list[str], qs: dict, body: dict):
     account_id = (qs.get("account") or [None])[0]
     acc = app.runtime.config.require_account(account_id)
-    provider, _, _ = app.runtime.provider_for(acc.id)
-    boxes = provider.list_mailboxes()
+    with app.runtime.session(acc.id) as provider:
+        boxes = _fresh_boxes(provider)
     return ok([_box_dict(b, acc.id) for b in boxes])
 
 
@@ -421,8 +440,8 @@ def _messages(app: App, method: str, rest: list[str], qs: dict, body: dict):
         mailbox = (stored or {}).get("mailbox") or (qs.get("mailbox") or ["INBOX"])[0]
         native = (stored or {}).get("native_id") or (stored or {}).get("uid") or rest[0]
         acc = app.runtime.config.require_account(account_id)
-        provider, _, _ = app.runtime.provider_for(acc.id)
-        fetched = provider.get_message(mailbox, str(native), peek=True)
+        with app.runtime.session(acc.id) as provider:
+            fetched = provider.get_message(mailbox, str(native), peek=True)
         return ok(fetched.to_dict())
     if rest and method == "POST" and len(rest) >= 2:
         msg_id = rest[0]
@@ -454,11 +473,16 @@ def _list_messages(app: App, params: dict):
         )
         return ok(rows)
     acc = app.runtime.config.require_account(account_id)
-    # Resolve section names like inbox/saved/sent
-    provider, account, _ = app.runtime.provider_for(acc.id)
-    boxes = provider.list_mailboxes()
+    with app.runtime.session(acc.id) as provider:
+        return _list_live_or_cached(app, acc, provider, mailbox, tagged, limit, params)
+
+
+def _list_live_or_cached(app: App, acc, provider, mailbox: str, tagged, limit: int, params: dict):
+    # Resolve section names like inbox/saved/sent. The folder list rarely changes, so
+    # reuse the connection's recent copy instead of a LIST round trip on every page.
     folder = mailbox
     if mailbox.lower() in {"inbox", "saved", "sent", "drafts", "archives", "trash", "junk"}:
+        boxes = _recent_boxes(provider)
         role = mailbox.lower()
         match = next((b for b in boxes if getattr(b, "role", "") == role), None)
         if role == "saved" and (not match or match.name.upper() == "INBOX"):
@@ -517,12 +541,12 @@ def _mutate_message(app: App, msg_id: str, action: str, body: dict, qs: dict):
     mailbox = (stored or {}).get("mailbox") or (qs.get("mailbox") or ["INBOX"])[0]
     native = (stored or {}).get("native_id") or (stored or {}).get("uid") or body.get("native_id")
     acc = app.runtime.config.require_account(account_id)
-    provider, _, _ = app.runtime.provider_for(acc.id)
     if action == "move":
         dest = body.get("mailbox") or body.get("dest")
         if not dest:
             raise UsageError("move requires mailbox")
-        provider.move(mailbox, str(native), dest)
+        with app.runtime.session(acc.id) as provider:
+            provider.move(mailbox, str(native), dest)
         if stored:
             stored["mailbox"] = dest
             app.runtime.store.conn.execute(
@@ -541,7 +565,8 @@ def _mutate_message(app: App, msg_id: str, action: str, body: dict, qs: dict):
             add = ["Seen"]
         else:
             remove = ["Seen"]
-        provider.set_flags(mailbox, str(native), add=add, remove=remove)
+        with app.runtime.session(acc.id) as provider:
+            provider.set_flags(mailbox, str(native), add=add, remove=remove)
         return ok({"id": msg_id, "action": action})
     if action == "tag":
         tags = body.get("tags") or body.get("tag") or []

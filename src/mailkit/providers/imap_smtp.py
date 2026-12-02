@@ -6,6 +6,7 @@ import imaplib
 import smtplib
 import ssl
 import threading
+import time
 from email import policy
 from email.parser import BytesParser
 
@@ -24,6 +25,7 @@ from mailkit.parser import parse_flags, parse_rfc822
 from mailkit.providers.base import BaseProvider
 
 log = get_logger("mailkit.imap")
+CHECK_INTERVAL = 15.0
 
 
 def _ssl_context() -> ssl.SSLContext:
@@ -46,6 +48,7 @@ class ImapSmtpProvider(BaseProvider):
         self.rate = TokenBucket(rate=4.0, burst=10.0)
         self._auth = XOAuth2Auth() if account.auth in {"oauth2", "xoauth2"} else PasswordAuth()
         self.folder_map = None
+        self._checked = 0.0  # when the connection last answered
 
     def capabilities(self) -> set[str]:
         caps = {"list", "read", "search", "move", "flags", "send", "drafts", "idle"}
@@ -56,8 +59,13 @@ class ImapSmtpProvider(BaseProvider):
             selected = self._selected
             previous_validity = self._uidvalidity.get(selected)
             if self._imap is not None:
+                # Every IMAP command calls connect(); probe at most once per CHECK_INTERVAL
+                # instead of a NOOP round trip before each command.
+                if time.monotonic() - self._checked < CHECK_INTERVAL:
+                    return self._imap
                 try:
                     self._imap.noop()
+                    self._checked = time.monotonic()
                     return self._imap
                 except Exception:
                     try:
@@ -101,6 +109,7 @@ class ImapSmtpProvider(BaseProvider):
                 except Exception as exc:
                     log.warning("could not persist secrets for %s: %s", self.account.id, exc)
             self._imap = client
+            self._checked = time.monotonic()
             if selected:
                 self._uidvalidity.clear()
                 try:
