@@ -1,6 +1,6 @@
 #!/bin/zsh
-# Sign and ship the native apps. Run from Terminal on the Mac you are logged in to:
-# code signing needs the unlocked login keychain, which SSH sessions cannot use.
+# Sign and ship the native apps. Works from Terminal on the Mac or over SSH: over SSH
+# the login keychain is locked, so the script asks for the Mac login password first.
 #
 #   clients/apple/release.sh mac         build the signed Mac app and install it in ~/Applications
 #   clients/apple/release.sh testflight  archive the iPhone/iPad app and upload it for internal TestFlight testers
@@ -10,6 +10,24 @@ cd "${0:A:h}/../.."
 project=clients/apple/MailKit.xcodeproj
 build=$(sed -nE 's/.*CURRENT_PROJECT_VERSION = ([0-9]+);.*/\1/p' $project/project.pbxproj | head -1)
 python3 scripts/check-apple.py
+
+# Make sure codesign can reach the signing key before spending minutes on a build.
+keychain=~/Library/Keychains/login.keychain-db
+probe=$(mktemp -d)/probe
+cp /usr/bin/true $probe
+if ! codesign --force --sign "Apple Development" --timestamp=none $probe 2>/dev/null; then
+  print "Unlocking the login keychain for signing (enter the Mac login password for $USER)."
+  security unlock-keychain $keychain
+  if ! codesign --force --sign "Apple Development" --timestamp=none $probe 2>/dev/null; then
+    # The key's access list does not yet allow Apple's command-line tools; approve them once.
+    print "Allowing codesign to use the signing keys (enter the same password again)."
+    read -rs "password?Password: "; print
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" $keychain >/dev/null
+    unset password
+    codesign --force --sign "Apple Development" --timestamp=none $probe ||
+      { print -u2 "codesign still cannot use the signing key; open Keychain Access and check the Apple Development certificate."; exit 1; }
+  fi
+fi
 
 case "${1:-}" in
 mac)
