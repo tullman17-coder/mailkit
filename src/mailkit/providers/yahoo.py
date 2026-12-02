@@ -22,7 +22,7 @@ class YahooPlugin:
         if account.provider == "yahoo":
             return True
         domain = (account.address.split("@")[-1] if "@" in account.address else "").lower()
-        return domain in {"yahoo.com", "ymail.com", "rocketmail.com"} or "yahoo" in account.imap.host
+        return domain in {"yahoo.com", "ymail.com", "rocketmail.com", "aol.com", "aim.com"} or "yahoo" in account.imap.host or "aol.com" in account.imap.host
 
     def create(self, account: AccountConfig, secrets: dict[str, Any], *, store=None) -> YahooProvider:
         spec = WELL_KNOWN["yahoo.com"]

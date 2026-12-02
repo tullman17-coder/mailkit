@@ -38,7 +38,7 @@ mailkit-doctor = "mailkit.doctor:watchdog_main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-mailkit = ["py.typed"]
+mailkit = ["py.typed", "SKILL.md", "ui/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

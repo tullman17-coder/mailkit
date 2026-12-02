@@ -8,10 +8,10 @@ import socket
 import ssl
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from mailkit.events import EventBus
 from mailkit.logutil import get_logger
@@ -23,6 +23,22 @@ from mailkit.webhooks import WebhookDispatcher
 log = get_logger("mailkit.api")
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+CORS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+    "Access-Control-Allow-Methods": "GET,POST,DELETE,PATCH,OPTIONS",
+}
+UI_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+}
 
 
 @dataclass
@@ -33,6 +49,7 @@ class App:
     webhooks: WebhookDispatcher
     token: str
     started_at: str
+    oauth_sessions: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -45,15 +62,17 @@ class Response:
 
 def json_response(payload: Any, status: int = 200) -> Response:
     body = json.dumps(payload, default=str).encode("utf-8")
-    return Response(
-        status=status,
-        body=body,
-        headers={"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(body))},
-    )
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": str(len(body)),
+        **CORS,
+    }
+    return Response(status=status, body=body, headers=headers)
 
 
 class Handler(BaseHTTPRequestHandler):
     app: App
+    principal: dict | None = None
 
     def log_message(self, fmt: str, *args) -> None:
         log.debug("%s - %s", self.address_string(), fmt % args)
@@ -61,15 +80,21 @@ class Handler(BaseHTTPRequestHandler):
     def _unauthorized(self) -> None:
         self._write(json_response(fail({"code": "auth", "message": "invalid token"}), 401))
 
-    def _check_auth(self) -> bool:
+    def _extract_token(self) -> str:
         header = self.headers.get("Authorization") or ""
         token = ""
         if header.startswith("Bearer "):
             token = header[7:].strip()
         if not token:
             token = parse_qs(urlparse(self.path).query).get("token", [""])[0]
-        # Loopback is still token-gated so other local users cannot call the API.
-        return token == self.app.token
+        return token
+
+    def _check_auth(self) -> bool:
+        from mailkit.authz import resolve_principal
+
+        principal = resolve_principal(self.app, self._extract_token())
+        self.principal = principal
+        return principal is not None
 
     def do_GET(self):  # noqa: N802
         self._dispatch()
@@ -85,15 +110,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):  # noqa: N802
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "GET,POST,DELETE,PATCH,OPTIONS")
+        for k, v in CORS.items():
+            self.send_header(k, v)
         self.end_headers()
 
     def _dispatch(self) -> None:
         parsed = urlparse(self.path)
+        if self.command == "GET" and (parsed.path in {"/", "/ui", "/ui/"} or parsed.path.startswith("/ui/")):
+            self._static(parsed.path)
+            return
         if parsed.path in {"/v1/events/ws", "/v1/ws"}:
-            if not self._check_auth() and parse_qs(parsed.query).get("token", [""])[0] != self.app.token:
+            if not self._check_auth():
                 self._unauthorized()
                 return
             self._websocket(parsed)
@@ -116,7 +143,10 @@ class Handler(BaseHTTPRequestHandler):
             from mailkit.errors import MailkitError
 
             if isinstance(exc, MailkitError):
-                self._write(json_response(fail(exc.to_dict()), exc.exit_code if exc.exit_code >= 400 else 400))
+                from mailkit.errors import AuthError
+
+                status = 401 if isinstance(exc, AuthError) else (exc.exit_code if exc.exit_code >= 400 else 400)
+                self._write(json_response(fail(exc.to_dict()), status))
                 return
             log.exception("api error")
             self._write(json_response(fail({"code": "error", "message": str(exc)}), 500))
@@ -131,12 +161,49 @@ class Handler(BaseHTTPRequestHandler):
 
     def _write(self, resp: Response) -> None:
         self.send_response(resp.status)
-        headers = resp.headers or {"Content-Type": "application/json"}
+        headers = dict(CORS)
+        headers.update(resp.headers or {"Content-Type": "application/json"})
         for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
         if resp.body:
             self.wfile.write(resp.body)
+
+    def _static(self, path: str) -> None:
+        try:
+            from mailkit.desktop import desktop_dir
+
+            root = desktop_dir().resolve()
+        except Exception:
+            self.send_error(404, "Desktop UI not found")
+            return
+        rel = unquote(path)
+        if rel in {"/", "/ui", "/ui/"}:
+            rel = "index.html"
+        elif rel.startswith("/ui/"):
+            rel = rel[4:]
+        else:
+            rel = rel.lstrip("/")
+        candidate = (root / rel).resolve()
+        if candidate.is_dir():
+            candidate = candidate / "index.html"
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            self.send_error(403)
+            return
+        if not candidate.is_file():
+            self.send_error(404)
+            return
+        data = candidate.read_bytes()
+        ctype = UI_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in CORS.items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
 
     def _sse(self, resp: Response) -> None:
         self.send_response(200)

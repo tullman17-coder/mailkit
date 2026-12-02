@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from mailkit.cli.install import unit_text
@@ -58,8 +60,32 @@ def test_ensure_engine_skips_nested_spawn(tmp_path, monkeypatch):
 def test_install_units_mark_frozen_children_as_daemon(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.frozen", True, raising=False)
     plist = unit_text("launchd", tmp_path)
-    assert "-m" not in plist
+    import plistlib
+    assert "-m" not in plistlib.loads(plist.encode())["ProgramArguments"]
     assert "MAILKIT_ROLE" in plist
     unit = unit_text("systemd", tmp_path)
     assert "MAILKIT_ROLE=daemon" in unit
     assert "-m mailkit" not in unit
+
+
+def test_apply_os_service_writes_unit_without_activating(tmp_path):
+    from mailkit.cli.install import apply_os_service
+
+    calls = []
+
+    def runner(cmd, **kwargs):
+        calls.append(cmd)
+        class Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return Result()
+
+    info = apply_os_service(tmp_path, "launchd", activate=False, runner=runner, home=tmp_path)
+    written = Path(info["path"])
+    assert written == tmp_path / "Library" / "LaunchAgents" / "dev.mailkit.daemon.plist"
+    assert written.exists()
+    text = written.read_text()
+    assert "MAILKIT_HOME" in text
+    assert "KeepAlive" in text
+    assert calls == []

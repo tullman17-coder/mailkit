@@ -7,6 +7,7 @@ import getpass
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from mailkit import SCHEMA_VERSION, __version__
@@ -60,8 +61,9 @@ def build_parser() -> argparse.ArgumentParser:
     svc_sub.add_parser("status", help="show daemon and account watcher status")
     runp = svc_sub.add_parser("run", help="run the daemon in the foreground")
     runp.add_argument("--background-child", action="store_true", help=argparse.SUPPRESS)
-    inst = svc_sub.add_parser("install", help="print systemd user unit or launchd plist")
+    inst = svc_sub.add_parser("install", help="install and load the user service so the engine starts at login")
     inst.add_argument("--target", choices=["systemd", "launchd"], default=None)
+    inst.add_argument("--print", dest="print_unit", action="store_true", help="print the unit instead of installing it")
 
     # accounts
     acc = sub.add_parser("accounts", help="add, list, and remove partitioned accounts")
@@ -85,6 +87,18 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--no-discover", action="store_true")
     add.add_argument("--watch", default="auto")
     acc_sub.add_parser("remove", help="remove an account").add_argument("id")
+    edit = acc_sub.add_parser("edit", help="update account name, hosts, password, or enabled flag")
+    edit.add_argument("id")
+    edit.add_argument("--name")
+    edit.add_argument("--enabled", action=argparse.BooleanOptionalAction, default=None)
+    edit.add_argument("--watch")
+    edit.add_argument("--imap-host")
+    edit.add_argument("--imap-port", type=int)
+    edit.add_argument("--imap-tls", action=argparse.BooleanOptionalAction, default=None)
+    edit.add_argument("--smtp-host")
+    edit.add_argument("--smtp-port", type=int)
+    edit.add_argument("--username")
+    edit.add_argument("--password")
     show = acc_sub.add_parser("show", help="show one account")
     show.add_argument("id")
     test = acc_sub.add_parser("test", help="test IMAP login and list folders")
@@ -131,8 +145,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     reply = sub.add_parser("reply", help="reply to a cached message")
     reply.add_argument("id")
-    reply.add_argument("--body", required=True)
+    reply_body = reply.add_mutually_exclusive_group(required=True)
+    reply_body.add_argument("--body")
+    reply_body.add_argument("--body-file", help="UTF-8 reply text file")
     reply.add_argument("--html")
+    reply.add_argument("--draft", action="store_true", help="save in the original account's Drafts folder; do not send")
+
+    unsub = sub.add_parser("unsubscribe", help="preview email unsubscribe; explicit confirmation executes HTTPS or saves a mailto draft")
+    unsub.add_argument("id", help="cached original message ID")
+    unsub.add_argument("--confirm", metavar="CONFIRMATION_TOKEN", help="exact token from an owner-approved preview")
 
     watch = sub.add_parser("watch", help="stream live mailbox events as NDJSON")
     _add_event_filters(watch)
@@ -197,6 +218,24 @@ def build_parser() -> argparse.ArgumentParser:
     doc.add_argument("--repair", action="store_true", help="apply safe repairs")
     doc.add_argument("--start", action="store_true", help="start the daemon if it is down")
     doc.add_argument("--interval", type=float, default=60.0, help="loop/watchdog interval in seconds")
+
+    keys = sub.add_parser("keys", help="named API keys for cloud agents")
+    keys_sub = keys.add_subparsers(dest="keys_cmd", required=True)
+    keys_sub.add_parser("list")
+    kadd = keys_sub.add_parser("add")
+    kadd.add_argument("--name", required=True)
+    kadd.add_argument("--scope", default="read,write", help="comma list: read, write, admin")
+    krm = keys_sub.add_parser("remove")
+    krm.add_argument("id")
+
+    exp = sub.add_parser("expose", help="HTTPS relay so off-box agents can reach the local API")
+    exp_sub = exp.add_subparsers(dest="exp_cmd", required=True)
+    exp_sub.add_parser("start", help="start a Cloudflare quick tunnel to 127.0.0.1")
+    exp_sub.add_parser("status")
+    exp_sub.add_parser("stop")
+
+    sk = sub.add_parser("skill", help="print or install the Mailkit agent skill")
+    sk.add_argument("--install", action="store_true", help="copy SKILL.md into ~/.grok/skills/mailkit")
 
     return p
 
@@ -300,6 +339,12 @@ def _dispatch(args, root: Path, out: Printer) -> int:
         return run_desktop(root)
     if args.cmd == "doctor":
         return _doctor(args, root, out)
+    if args.cmd == "keys":
+        return _keys_cmd(args, root, out, client)
+    if args.cmd == "expose":
+        return _expose_cmd(args, root, out)
+    if args.cmd == "skill":
+        return _skill_cmd(args, out)
     if args.cmd == "plugins":
         client.require_daemon()
         out.data(_unwrap(client.request("GET", "/v1/plugins")))
@@ -319,11 +364,20 @@ def _dispatch(args, root: Path, out: Printer) -> int:
         out.data(_unwrap(client.request("POST", "/v1/send", body=body)))
         return 0
     if args.cmd == "reply":
-        body = {"account": account, "id": args.id, "body": args.body, "html": args.html}
+        try:
+            text = Path(args.body_file).read_text(encoding="utf-8") if args.body_file else args.body
+        except (OSError, UnicodeError) as exc:
+            raise UsageError("Cannot read UTF-8 reply body file") from exc
+        # Omitted account means the original message account, never the configured default.
+        body = {"account": args.account, "id": args.id, "body": text, "html": args.html, "draft": args.draft}
         out.data(_unwrap(client.request("POST", "/v1/reply", body=body)))
         return 0
     if args.cmd == "watch":
         return _stream(args, client, out, account)
+    if args.cmd == "unsubscribe":
+        body = {"id": args.id, "account": args.account, "confirmation_token": args.confirm}
+        out.data(_unwrap(client.request("POST", "/v1/unsubscribe", body=body)))
+        return 0
     if args.cmd == "events":
         return _events(args, client, out, account)
     if args.cmd == "subscriptions":
@@ -372,9 +426,29 @@ def _service(args, root, out, client: ApiClient) -> int:
         target = args.target
         if target is None:
             target = "launchd" if sys.platform == "darwin" else "systemd"
-        from mailkit.cli.install import unit_text
+        from mailkit.cli.install import apply_os_service, unit_text
 
-        sys.stdout.write(unit_text(target, root))
+        if args.print_unit:
+            sys.stdout.write(unit_text(target, root))
+            return 0
+        if not load_config(root).daemon.auto_start:
+            out.data(
+                {"status": "skipped", "reason": "auto_start=false"},
+                text="auto_start is disabled; not installing a local engine",
+            )
+            return 0
+        info = apply_os_service(root, target, activate=True)
+        if not is_running(root):
+            try:
+                info["pid"] = spawn_background(root)
+                info["status"] = "started"
+            except Exception as exc:
+                info["status"] = "loaded" if info.get("loaded") else "installed"
+                info["warning"] = str(exc)
+        else:
+            info["status"] = "running"
+            info["pid"] = read_pid(root)
+        out.data(info, text=f"installed {info['path']} ({info.get('status')})")
         return 0
     return ExitCode.USAGE
 
@@ -404,6 +478,44 @@ def _accounts(args, root, out, client: ApiClient) -> int:
             except MailkitError:
                 pass
         out.data({"removed": args.id}, text=f"removed {args.id}")
+        return 0
+    if args.acc_cmd == "edit":
+        body: dict = {"id": args.id}
+        if args.name is not None:
+            body["name"] = args.name
+        if args.enabled is not None:
+            body["enabled"] = args.enabled
+        if args.watch:
+            body["watch"] = args.watch
+        imap, smtp = {}, {}
+        if args.imap_host:
+            imap["host"] = args.imap_host
+        if args.imap_port:
+            imap["port"] = args.imap_port
+        if args.imap_tls is not None:
+            imap["tls"] = args.imap_tls
+        if args.smtp_host:
+            smtp["host"] = args.smtp_host
+        if args.smtp_port:
+            smtp["port"] = args.smtp_port
+        if imap:
+            body["imap"] = imap
+        if smtp:
+            body["smtp"] = smtp
+        if args.username:
+            body["username"] = args.username
+        if args.password:
+            body["password"] = args.password
+        if is_running(root):
+            out.data(_unwrap(client.request("PATCH", f"/v1/accounts/{args.id}", body=body)))
+            return 0
+        acc = runtime.config.accounts.get(args.id)
+        if not acc:
+            raise UsageError(f"unknown account {args.id}")
+        from mailkit.api.routes import apply_account_patch
+
+        apply_account_patch(runtime, acc, body)
+        out.data(_acc_row(acc), text=f"updated {args.id}")
         return 0
     if args.acc_cmd == "test":
         client.require_daemon()
@@ -444,16 +556,43 @@ def _accounts(args, root, out, client: ApiClient) -> int:
             body["client_secret"] = args.client_secret
         if args.auth == "oauth2":
             from mailkit.api.routes import _account_from_body
-            from mailkit.oauth_flow import run_local_oauth
+            from mailkit.oauth_flow import resolve_client_id, run_local_oauth
 
+            if args.client_id:
+                body["oauth"]["client_id"] = args.client_id
+            if is_running(root):
+                created = _unwrap(client.request("POST", "/v1/accounts", body=body))
+                acc_id = created.get("id")
+                flow = created.get("oauth_flow") or {}
+                if flow.get("authorize_url"):
+                    out.data(created, text=f"added {acc_id}; finish sign-in in the browser")
+                    deadline = time.time() + 300
+                    while time.time() < deadline:
+                        status = _unwrap(client.request("GET", f"/v1/accounts/{acc_id}/oauth"))
+                        if (status or {}).get("status") == "ready":
+                            out.data(status, text=f"authorized {acc_id}")
+                            return 0
+                        if (status or {}).get("status") == "error":
+                            raise UsageError(status.get("error") or "OAuth failed")
+                        time.sleep(0.4)
+                    raise UsageError("OAuth timed out waiting for the browser callback")
+                out.data(created)
+                return 0
             acc = _account_from_body(body)
+            cid = resolve_client_id(acc, {"client_id": args.client_id}, vault=runtime.vault)
+            if cid:
+                acc.oauth.client_id = cid
             runtime.config.accounts[acc.id] = acc
             save_config(runtime.config, root)
             secrets = {}
             if args.client_secret:
                 secrets["client_secret"] = args.client_secret
+            if args.client_id:
+                secrets["client_id"] = args.client_id
             tokens = run_local_oauth(acc, secrets)
             runtime.vault.put_account(acc.id, {**secrets, **tokens})
+            if cid:
+                runtime.vault.put_oauth_client(acc.provider or "gmail", {"client_id": cid})
             out.data(_acc_row(acc), text=f"added {acc.id} ({acc.address}) via oauth2")
             return 0
         if is_running(root):
@@ -589,7 +728,9 @@ def _webhooks(args, client, out, account) -> int:
         return 0
     if args.wh_cmd == "add":
         body = {"url": args.url, "name": args.name, "secret": args.secret, "filter": _filter_query(args, account)}
-        out.data(_unwrap(client.request("POST", "/v1/webhooks", body=body)))
+        created = _unwrap(client.request("POST", "/v1/webhooks", body=body))
+        secret = (created or {}).get("secret") or args.secret
+        out.data(created, text=f"webhook {(created or {}).get('id')} -> {args.url}\nsecret {secret} (shown once)")
         return 0
     if args.wh_cmd == "remove":
         out.data(_unwrap(client.request("DELETE", f"/v1/webhooks/{args.id}")))
@@ -631,3 +772,95 @@ def _doctor(args, root: Path, out: Printer) -> int:
     report = run_doctor(root, repair=repair, start_daemon=start)
     out.data(report.to_dict(), text=report.render())
     return 0 if report.ok else ExitCode.ERROR
+
+
+def _keys_cmd(args, root: Path, out: Printer, client: ApiClient) -> int:
+    from mailkit.runtime import open_runtime
+
+    runtime = open_runtime(root)
+    if args.keys_cmd == "list":
+        rows = runtime.vault.list_api_keys()
+        if is_running(root):
+            try:
+                rows = _unwrap(client.request("GET", "/v1/keys")) or rows
+            except MailkitError:
+                pass
+        out.data(rows)
+        return 0
+    if args.keys_cmd == "add":
+        scopes = [s.strip() for s in (args.scope or "").split(",") if s.strip()]
+        created = runtime.vault.create_api_key(args.name, scopes)
+        text = (
+            f"created {created['id']}  name={created['name']}  scopes={','.join(created['scopes'])}\n"
+            f"token  {created['token']}\n"
+            "Store this token as MAILKIT_TOKEN. It is not shown again."
+        )
+        out.data(created, text=text)
+        return 0
+    if args.keys_cmd == "remove":
+        ok_rm = runtime.vault.delete_api_key(args.id)
+        if is_running(root):
+            try:
+                client.request("DELETE", f"/v1/keys/{args.id}")
+            except MailkitError:
+                pass
+        if not ok_rm:
+            raise UsageError(f"unknown key {args.id}")
+        out.data({"removed": args.id}, text=f"removed {args.id}")
+        return 0
+    return ExitCode.USAGE
+
+
+def _expose_cmd(args, root: Path, out: Printer) -> int:
+    from mailkit.config import load_config
+    from mailkit.expose import start, status, stop
+
+    if args.exp_cmd == "stop":
+        rec = stop(root)
+        out.data(rec, text="stopped tunnel" if not rec.get("running") else "tunnel still listed")
+        return 0
+    if args.exp_cmd == "status":
+        rec = status(root)
+        url = rec.get("url") or "(none)"
+        state = "up" if rec.get("running") else "down"
+        out.data(rec, text=f"expose {state}  {url}")
+        return 0
+    cfg = load_config(root)
+    origin = f"http://{cfg.daemon.host}:{cfg.daemon.port}"
+    rec = start(root, origin=origin)
+    text = (
+        f"public URL  {rec.get('url')}\n"
+        f"Give cloud agents MAILKIT_BASE={rec.get('url')} and a key from `mailkit keys add`.\n"
+        "The engine stays on this Mac; the tunnel is only a relay."
+    )
+    out.data(rec, text=text)
+    return 0
+
+
+def _skill_text() -> str:
+    here = Path(__file__).resolve()
+    for path in (
+        here.parents[1] / "SKILL.md",
+        here.parents[3] / "skills" / "mailkit" / "SKILL.md",
+    ):
+        if path.exists():
+            return path.read_text()
+    raise UsageError("Mailkit skill file is missing from this install")
+
+
+def _skill_cmd(args, out: Printer) -> int:
+    text = _skill_text()
+    if not args.install:
+        out.data({"skill": "mailkit"}, text=text)
+        return 0
+    dests = []
+    grok = Path.home() / ".grok" / "skills" / "mailkit"
+    agents = Path.home() / ".agents" / "skills" / "mailkit"
+    grok.mkdir(parents=True, exist_ok=True)
+    (grok / "SKILL.md").write_text(text)
+    dests.append(str(grok / "SKILL.md"))
+    agents.mkdir(parents=True, exist_ok=True)
+    (agents / "SKILL.md").write_text(text)
+    dests.append(str(agents / "SKILL.md"))
+    out.data({"installed": dests}, text="installed:\n" + "\n".join(dests))
+    return 0

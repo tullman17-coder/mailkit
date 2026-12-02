@@ -94,6 +94,38 @@ def test_default_account_fixed(tmp_path: Path):
     assert loaded.defaults.account == "work"
 
 
+def test_unresolved_host_rewritten_to_registrar_imap(tmp_path: Path, monkeypatch):
+    from mailkit.discovery import Discovered
+
+    cfg = AppConfig()
+    cfg.accounts["tom"] = AccountConfig(
+        id="tom",
+        address="tom@zermobrands.com",
+        provider="imap",
+        imap=ImapSettings(host="imap.zermobrands.com"),
+    )
+    save_config(cfg, tmp_path)
+    Vault(tmp_path).put_account("tom", {"password": "x"})
+
+    def fake_discover(address, **kwargs):
+        return Discovered(
+            provider_id="imap",
+            auth_hint="password",
+            imap_host="imap.porkbun.com",
+            smtp_host="smtp.porkbun.com",
+            source="mx",
+        )
+
+    monkeypatch.setattr("mailkit.doctor.discover", fake_discover)
+    monkeypatch.setattr("mailkit.doctor.host_resolves", lambda host: host == "imap.porkbun.com")
+    report = run_doctor(tmp_path, repair=True)
+    finding = next(f for f in report.findings if f.check == "endpoints")
+    assert finding.status == "repaired"
+    loaded = __import__("mailkit.config", fromlist=["load_config"]).load_config(tmp_path)
+    assert loaded.accounts["tom"].imap.host == "imap.porkbun.com"
+    assert loaded.accounts["tom"].smtp.host == "smtp.porkbun.com"
+
+
 def test_custom_domain_hosts_not_guessed(tmp_path: Path):
     cfg = AppConfig()
     cfg.accounts["work"] = AccountConfig(id="work", address="me@not-a-real-tld.invalid", provider="imap")

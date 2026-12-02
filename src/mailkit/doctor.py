@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from mailkit.config import AccountConfig, AppConfig, load_config, save_config
-from mailkit.discovery import WELL_KNOWN, discover, domain_of
+from mailkit.discovery import WELL_KNOWN, discover, domain_of, host_resolves
 from mailkit.errors import AuthError, ConfigError
 from mailkit.ids import new_id
 from mailkit.logutil import get_logger
@@ -330,32 +330,54 @@ def check_account_secrets(ctx: DoctorContext) -> Finding:
     return Finding("credentials", "Account credentials", "ok", "pass", "enabled accounts have credentials")
 
 
+def _discoverable_hosts(acc: AccountConfig):
+    if not acc.address:
+        return None
+    try:
+        spec = discover(acc.address)
+    except Exception:
+        return None
+    if spec.imap_host and host_resolves(spec.imap_host):
+        return spec
+    return None
+
+
 def check_endpoints(ctx: DoctorContext) -> Finding:
     try:
         cfg = load_config(ctx.root)
     except Exception as exc:
         return Finding("endpoints", "IMAP/SMTP endpoints", "error", "skip", str(exc), auto=False)
     missing = []
+    unresolved = []
     fixable = []
     for acc in cfg.accounts.values():
         if not acc.enabled:
             continue
-        if acc.imap.host:
+        broken = (not acc.imap.host) or (acc.imap.host and not host_resolves(acc.imap.host))
+        if not broken:
             continue
-        missing.append(acc.id)
-        if _well_known_for(acc):
+        if acc.imap.host:
+            unresolved.append(f"{acc.id} ({acc.imap.host})")
+        else:
+            missing.append(acc.id)
+        if _discoverable_hosts(acc):
             fixable.append(acc.id)
-    if not missing:
-        return Finding("endpoints", "IMAP/SMTP endpoints", "ok", "pass", "every enabled account has an IMAP host")
-    return Finding(
-        "endpoints",
-        "IMAP/SMTP endpoints",
-        "error",
-        "fail",
-        "no IMAP host for: " + ", ".join(missing),
-        auto=bool(fixable),
-        details={"missing": missing, "fixable": fixable},
-    )
+    if unresolved or missing:
+        parts = []
+        if unresolved:
+            parts.append("IMAP hostname does not exist for: " + ", ".join(unresolved))
+        if missing:
+            parts.append("no IMAP host for: " + ", ".join(missing))
+        return Finding(
+            "endpoints",
+            "IMAP/SMTP endpoints",
+            "error",
+            "fail",
+            "; ".join(parts),
+            auto=bool(fixable),
+            details={"missing": missing, "unresolved": unresolved, "fixable": fixable},
+        )
+    return Finding("endpoints", "IMAP/SMTP endpoints", "ok", "pass", "every enabled account has an IMAP host")
 
 
 def _well_known_for(acc: AccountConfig):
@@ -373,11 +395,14 @@ def repair_endpoints(ctx: DoctorContext, finding: Finding) -> str:
     cfg = load_config(ctx.root)
     notes = []
     for acc in cfg.accounts.values():
-        if acc.imap.host or not acc.enabled or not acc.address:
+        if not acc.enabled or not acc.address:
             continue
-        if not _well_known_for(acc):
+        broken = (not acc.imap.host) or (acc.imap.host and not host_resolves(acc.imap.host))
+        if not broken:
             continue
-        spec = discover(acc.address)
+        spec = _discoverable_hosts(acc)
+        if spec is None:
+            continue
         acc.imap.host = spec.imap_host
         acc.imap.port = spec.imap_port
         acc.imap.tls = spec.imap_tls
@@ -389,8 +414,16 @@ def repair_endpoints(ctx: DoctorContext, finding: Finding) -> str:
             acc.provider = spec.provider_id
         notes.append(f"{acc.id}->{spec.imap_host}")
     save_config(cfg, ctx.root)
+    if ctx.runtime is not None:
+        ctx.runtime.reload()
+    if ctx.app is not None:
+        for acc_id in [n.split("->", 1)[0] for n in notes]:
+            try:
+                ctx.app.supervisor.start_account(acc_id)
+            except Exception:
+                pass
     if not notes:
-        raise RuntimeError("no well-known provider to fill; set --imap-host manually")
+        raise RuntimeError("no hosted or well-known IMAP to fill; set --imap-host manually")
     return "filled hosts " + ", ".join(notes)
 
 

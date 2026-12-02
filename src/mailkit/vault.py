@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import stat
 from pathlib import Path
 from typing import Any
@@ -49,7 +52,7 @@ class Vault:
         self.root = root
         self.path = vault_path(root)
         self._key = load_or_create_master_key(root)
-        self._data: dict[str, Any] = {"accounts": {}, "webhooks": {}, "oauth_clients": {}}
+        self._data: dict[str, Any] = {"accounts": {}, "webhooks": {}, "oauth_clients": {}, "api_keys": {}}
         self.load()
 
     def load(self) -> None:
@@ -68,6 +71,7 @@ class Vault:
         self._data.setdefault("accounts", {})
         self._data.setdefault("webhooks", {})
         self._data.setdefault("oauth_clients", {})
+        self._data.setdefault("api_keys", {})
 
     def save(self) -> None:
         nonce = os.urandom(12)
@@ -101,3 +105,52 @@ class Vault:
 
     def get_webhook_secret(self, webhook_id: str) -> str:
         return (self._data["webhooks"].get(webhook_id) or {}).get("secret") or ""
+
+    def _public_key(self, rec: dict[str, Any]) -> dict[str, Any]:
+        return {k: rec[k] for k in rec if k != "hash"}
+
+    def list_api_keys(self) -> list[dict[str, Any]]:
+        self._data.setdefault("api_keys", {})
+        return [self._public_key(rec) for rec in self._data["api_keys"].values()]
+
+    def create_api_key(self, name: str, scopes: list[str] | None = None) -> dict[str, Any]:
+        from mailkit.authz import normalize_scopes
+        from mailkit.ids import new_id
+        from mailkit.models import utcnow
+
+        key_id = new_id("key")
+        token = "mk_" + secrets.token_hex(24)
+        rec = {
+            "id": key_id,
+            "name": name or key_id,
+            "prefix": token[:11],
+            "hash": hashlib.sha256(token.encode("utf-8")).hexdigest(),
+            "scopes": normalize_scopes(scopes),
+            "created_at": utcnow(),
+        }
+        self._data.setdefault("api_keys", {})
+        self._data["api_keys"][key_id] = rec
+        self.save()
+        return {**self._public_key(rec), "token": token}
+
+    def delete_api_key(self, key_id: str) -> bool:
+        self._data.setdefault("api_keys", {})
+        if key_id not in self._data["api_keys"]:
+            return False
+        self._data["api_keys"].pop(key_id, None)
+        self.save()
+        return True
+
+    def verify_api_key(self, token: str) -> dict[str, Any] | None:
+        if not token:
+            return None
+        try:
+            self.load()
+        except Exception:
+            pass
+        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        for rec in self._data.get("api_keys", {}).values():
+            stored = rec.get("hash") or ""
+            if len(stored) == len(digest) and hmac.compare_digest(stored, digest):
+                return self._public_key(rec)
+        return None

@@ -10,7 +10,7 @@ from typing import Any, Iterator
 
 from mailkit.config import AppConfig
 from mailkit.errors import AuthError, DaemonError, MailkitError, NetworkError
-from mailkit.service import is_running, load_or_create_token
+from mailkit.service import is_running, load_or_create_token, wait_until_api
 
 
 class ApiClient:
@@ -20,8 +20,9 @@ class ApiClient:
         self.root = root
 
     def require_daemon(self) -> None:
-        if not is_running(self.root):
-            raise DaemonError("mailkit service is not running. Start it with: mailkit service start")
+        if is_running(self.root) or wait_until_api(self.root, timeout=1.5):
+            return
+        raise DaemonError("mailkit service is not running. Start it with: mailkit service start")
 
     def request(self, method: str, path: str, *, query: dict | None = None, body: dict | None = None) -> Any:
         url = self.base + path

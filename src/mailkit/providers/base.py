@@ -35,6 +35,9 @@ class BaseProvider:
     def send(self, from_addr: str, to: list[str], raw: bytes) -> str:
         raise NotImplementedError
 
+    def save_draft(self, raw: bytes, *, lookup_only: bool = False) -> dict:
+        raise NotImplementedError("This provider does not support saving drafts")
+
     def close(self) -> None:
         return None
 

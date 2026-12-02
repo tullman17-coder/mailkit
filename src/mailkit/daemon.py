@@ -52,6 +52,9 @@ def run(root=None, *, foreground: bool = True) -> int:
         pass
     webhooks.start()
     supervisor.start_all()
+    from mailkit.mirror import start_mirror_loop
+
+    start_mirror_loop(runtime, bus, stop)
     _heartbeat(app, stop)
     run_doctor(runtime.root, repair=runtime.config.daemon.doctor_repair, app=app, runtime=runtime)
     start_doctor_loop(

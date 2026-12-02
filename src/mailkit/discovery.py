@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+import subprocess
 from dataclasses import dataclass, field
 from email.utils import parseaddr
 from typing import Callable
@@ -96,10 +97,25 @@ _reg(
     "ymail.com",
     "rocketmail.com",
     provider_id="yahoo",
-    auth_hint="app_password",
+    auth_hint="oauth2",
     imap_host="imap.mail.yahoo.com",
     smtp_host="smtp.mail.yahoo.com",
-    notes=["Yahoo requires an app password when 2FA is enabled."],
+    oauth_auth_url="https://api.login.yahoo.com/oauth2/request_auth",
+    oauth_token_url="https://api.login.yahoo.com/oauth2/get_token",
+    oauth_scopes=["mail-r", "mail-w"],
+    notes=["Yahoo OAuth opens in the browser. App password still works if you prefer."],
+)
+_reg(
+    "aol.com",
+    "aim.com",
+    provider_id="yahoo",
+    auth_hint="oauth2",
+    imap_host="imap.aol.com",
+    smtp_host="smtp.aol.com",
+    oauth_auth_url="https://api.login.yahoo.com/oauth2/request_auth",
+    oauth_token_url="https://api.login.yahoo.com/oauth2/get_token",
+    oauth_scopes=["mail-r", "mail-w"],
+    notes=["AOL uses Yahoo OAuth. Continue opens the browser to sign in."],
 )
 _reg(
     "icloud.com",
@@ -149,6 +165,38 @@ def _dns_srv_stdlib(name: str) -> list[tuple[int, int, int, str]]:
     return []
 
 
+def host_resolves(host: str) -> bool:
+    if not host:
+        return False
+    try:
+        socket.getaddrinfo(host, None)
+        return True
+    except OSError:
+        return False
+
+
+def _parse_mx_text(out: str) -> list[tuple[int, str]]:
+    rows: list[tuple[int, str]] = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].isdigit():
+            rows.append((int(parts[0]), parts[-1].rstrip(".")))
+    return sorted(rows)
+
+
+def _mx_lookup_system(domain: str) -> list[tuple[int, str]]:
+    try:
+        out = subprocess.check_output(
+            ["dig", "+short", "MX", domain],
+            text=True,
+            timeout=5,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return []
+    return _parse_mx_text(out)
+
+
 def _mx_lookup(domain: str, resolver: MxFn | None = None) -> list[tuple[int, str]]:
     if resolver:
         return resolver(domain)
@@ -156,13 +204,116 @@ def _mx_lookup(domain: str, resolver: MxFn | None = None) -> list[tuple[int, str
         import dns.resolver  # type: ignore
 
         answers = dns.resolver.resolve(domain, "MX")
-        return sorted((r.preference, str(r.exchange).rstrip(".")) for r in answers)
+        rows = sorted((r.preference, str(r.exchange).rstrip(".")) for r in answers)
+        if rows:
+            return rows
     except Exception:
-        return []
+        pass
+    return _mx_lookup_system(domain)
 
 
 def _guess_hosts(domain: str) -> tuple[str, str]:
     return f"imap.{domain}", f"smtp.{domain}"
+
+
+@dataclass(frozen=True)
+class HostedMailbox:
+    """Public IMAP/SMTP for registrar-hosted mail, keyed by MX."""
+
+    id: str
+    mx_needles: tuple[str, ...]
+    imap_host: str
+    smtp_host: str
+    imap_port: int = 993
+    smtp_port: int = 587
+    smtp_starttls: bool = True
+    smtp_tls: bool = False
+    note: str = ""
+
+
+# MX for these products is the registrar's mail cluster, not imap.{customer-domain}.
+HOSTED_MAILBOXES: tuple[HostedMailbox, ...] = (
+    HostedMailbox(
+        "porkbun",
+        ("fwd1.porkbun.com", "fwd2.porkbun.com", ".porkbun.com"),
+        "imap.porkbun.com",
+        "smtp.porkbun.com",
+        note="Username is the full address. Use the mailbox password, not the Porkbun account password.",
+    ),
+    HostedMailbox(
+        "namecheap",
+        ("privateemail.com",),
+        "mail.privateemail.com",
+        "mail.privateemail.com",
+        smtp_port=465,
+        smtp_starttls=False,
+        smtp_tls=True,
+        note="Namecheap Private Email. Username is the full address.",
+    ),
+    HostedMailbox(
+        "godaddy",
+        ("secureserver.net", "godaddy.com"),
+        "imap.secureserver.net",
+        "smtpout.secureserver.net",
+        smtp_port=465,
+        smtp_starttls=False,
+        smtp_tls=True,
+        note="GoDaddy Workspace / Professional Email. Username is the full address.",
+    ),
+    HostedMailbox(
+        "ionos",
+        ("ionos.com", "1and1.com", "1and1.co.uk"),
+        "imap.ionos.com",
+        "smtp.ionos.com",
+        note="IONOS hosted mail. Username is the full address.",
+    ),
+    HostedMailbox(
+        "hostinger",
+        ("hostinger.com",),
+        "imap.hostinger.com",
+        "smtp.hostinger.com",
+        note="Hostinger hosted mail. Username is the full address.",
+    ),
+    HostedMailbox(
+        "dreamhost",
+        ("dreamhost.com",),
+        "imap.dreamhost.com",
+        "smtp.dreamhost.com",
+        note="DreamHost hosted mail. Username is the full address.",
+    ),
+    HostedMailbox(
+        "hover",
+        ("hover.com", "hostedemail.com"),
+        "mail.hostedemail.com",
+        "mail.hostedemail.com",
+        note="Hover / OpenSRS hosted mail. Username is the full address.",
+    ),
+)
+
+
+def _hosted_from_mx(mx_hosts: str) -> HostedMailbox | None:
+    for hosted in HOSTED_MAILBOXES:
+        if any(needle in mx_hosts for needle in hosted.mx_needles):
+            return hosted
+    return None
+
+
+def _from_hosted(hosted: HostedMailbox, domain: str) -> Discovered:
+    notes = [f"MX for {domain} is {hosted.id} email hosting; using {hosted.imap_host}."]
+    if hosted.note:
+        notes.append(hosted.note)
+    return Discovered(
+        provider_id="imap",
+        auth_hint="password",
+        imap_host=hosted.imap_host,
+        imap_port=hosted.imap_port,
+        smtp_host=hosted.smtp_host,
+        smtp_port=hosted.smtp_port,
+        smtp_starttls=hosted.smtp_starttls,
+        smtp_tls=hosted.smtp_tls,
+        source="mx",
+        notes=notes,
+    )
 
 
 def discover(
@@ -196,6 +347,20 @@ def discover(
         out = Discovered(**{**spec.__dict__})
         out.source = "mx"
         return out
+    hosted = _hosted_from_mx(mx_hosts)
+    if hosted:
+        return _from_hosted(hosted, domain)
+    if "protonmail" in mx_hosts or "proton.me" in mx_hosts:
+        return Discovered(
+            provider_id="imap",
+            auth_hint="password",
+            imap_host="",
+            source="mx",
+            notes=[
+                f"MX for {domain} points at Proton Mail. Standard IMAP is via Proton Bridge (127.0.0.1), "
+                "not imap.{domain}."
+            ],
+        )
 
     srv_imap = _srv_lookup(f"_imaps._tcp.{domain}", srv_resolver)
     srv_sub = _srv_lookup(f"_submission._tcp.{domain}", srv_resolver)
@@ -212,6 +377,17 @@ def discover(
         srv_sub.sort()
         _, _, smtp_port, smtp_host = srv_sub[0]
         source = "srv"
+    if source == "guess" and not host_resolves(imap_host):
+        return Discovered(
+            provider_id="imap",
+            auth_hint="password",
+            imap_host="",
+            source="none",
+            notes=[
+                f"No IMAP server found for {domain}. {imap_host} does not exist. "
+                "If this domain only forwards mail, add the destination mailbox instead."
+            ],
+        )
     if probe:
         notes.append("Manual host/port/TLS settings can override discovery at any time.")
     return Discovered(

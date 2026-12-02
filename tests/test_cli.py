@@ -18,6 +18,9 @@ def test_help_lists_required_commands():
         "subscriptions",
         "doctor",
         "desktop",
+        "keys",
+        "expose",
+        "skill",
     ):
         assert token in help_text
 

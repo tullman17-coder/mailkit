@@ -92,6 +92,9 @@ class Message:
     cc: list[Address] = field(default_factory=list)
     bcc: list[Address] = field(default_factory=list)
     reply_to: list[Address] = field(default_factory=list)
+    list_unsubscribe: str = ""
+    list_unsubscribe_post: str = ""
+    list_unsubscribe_ambiguous: bool = False
     flags: list[str] = field(default_factory=list)
     labels: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
