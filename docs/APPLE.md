@@ -3,7 +3,7 @@
 Open `clients/apple/MailKit.xcodeproj` in Xcode and select the shared **MailKit** scheme.
 One SwiftUI target supports iPhone/iPad on iOS 17+ and native Mac on macOS 14+.
 Bundle IDs: `org.zermo.mailkit` (Mac) and `org.zermo.mailkit.ios` (iPhone/iPad; the original ID belonged to a deleted App Store Connect record and cannot be reused). Selected team: **ZERMO BRANDS LLC — FMYLGYWYXW**.
-Version: **0.2.0 (8)**.
+Version: **0.2.0 (9)**. iPhone Duo: built with the iOS 27.2 SDK (full inner display) and supports multiple windows; App Store Connect has no Duo-specific setting.
 
 These are clients of the existing MailKit engine. Python, IMAP/SMTP connections,
 mail credentials, indexing, and routing rules run on your Mac or server. iOS does
