@@ -4,13 +4,27 @@
 #
 #   clients/apple/release.sh mac         build the signed Mac app and install it in ~/Applications
 #   clients/apple/release.sh testflight  archive the iPhone/iPad app and upload it for internal TestFlight testers
-#   clients/apple/release.sh upload      upload the existing archive again (after fixing the Xcode account login)
+#   clients/apple/release.sh upload      upload the existing archive again
+#
+# Apple sign-in uses the App Store Connect API key from the asc CLI (~/.asc/config.json) when
+# there is one, so an expired Xcode account login does not block provisioning or uploads.
 set -euo pipefail
 cd "${0:A:h}/../.."
 
 project=clients/apple/MailKit.xcodeproj
 build=$(sed -nE 's/.*CURRENT_PROJECT_VERSION = ([0-9]+);.*/\1/p' $project/project.pbxproj | head -1)
 python3 scripts/check-apple.py
+
+apple_auth=()
+if [[ -f ~/.asc/config.json ]]; then
+  apple_auth=(${(f)"$(python3 -c '
+import json, os
+d = json.load(open(os.path.expanduser("~/.asc/config.json")))
+if d.get("private_key_path") and d.get("key_id") and d.get("issuer_id"):
+    print("-authenticationKeyPath", os.path.expanduser(d["private_key_path"]), "-authenticationKeyID", d["key_id"],
+          "-authenticationKeyIssuerID", d["issuer_id"], sep="\n")
+')"})
+fi
 
 # Make sure codesign can reach the signing key before spending minutes on a build.
 keychain=~/Library/Keychains/login.keychain-db
@@ -34,7 +48,7 @@ case "${1:-}" in
 mac)
   xcodebuild -project $project -scheme MailKit -configuration Release \
     -destination 'platform=macOS,arch=arm64' -derivedDataPath build/apple-macos-release \
-    -allowProvisioningUpdates build
+    -allowProvisioningUpdates $apple_auth build
   app=build/apple-macos-release/Build/Products/Release/MailKit.app
   codesign --verify --strict "$app"
   osascript -e 'tell application id "org.zermo.mailkit" to quit' 2>/dev/null || true
@@ -46,11 +60,18 @@ mac)
   print "Installed MailKit build $build in ~/Applications."
   ;;
 testflight|upload)
+  # TestFlight needs an app record for the bundle ID; it cannot be created by the upload.
+  if (( $+commands[asc] )) && listing=$(asc apps list --bundle-id org.zermo.mailkit --output json 2>/dev/null) &&
+     [[ $(print -r -- $listing | python3 -c 'import json, sys; print(len(json.load(sys.stdin).get("data", [])))') == 0 ]]; then
+    print -u2 "App Store Connect has no app for org.zermo.mailkit yet. Create it first (App Store Connect > Apps > +,"
+    print -u2 "or: asc web apps create --name MailKit --bundle-id org.zermo.mailkit --sku mailkit-ios), then run this again."
+    exit 1
+  fi
   archive=build/MailKit-$build.xcarchive
   if [[ $1 == testflight ]]; then
     xcodebuild -project $project -scheme MailKit -configuration Release \
       -destination 'generic/platform=iOS' -derivedDataPath build/apple-device \
-      -archivePath $archive -allowProvisioningUpdates archive
+      -archivePath $archive -allowProvisioningUpdates $apple_auth archive
   fi
   [[ -d $archive ]] || { print -u2 "No archive for build $build; run: clients/apple/release.sh testflight"; exit 1; }
   upload=build/ExportOptions-build$build-upload.plist
@@ -58,7 +79,7 @@ testflight|upload)
   plutil -replace destination -string upload $upload
   plutil -replace testFlightInternalTestingOnly -bool true $upload
   xcodebuild -exportArchive -archivePath $archive -exportPath build/testflight-$build \
-    -exportOptionsPlist $upload -allowProvisioningUpdates
+    -exportOptionsPlist $upload -allowProvisioningUpdates $apple_auth
   print "Uploaded build $build. After Apple finishes processing, install it from TestFlight."
   ;;
 *)
