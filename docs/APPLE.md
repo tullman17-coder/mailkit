@@ -2,7 +2,7 @@
 
 Open `clients/apple/MailKit.xcodeproj` in Xcode and select the shared **MailKit** scheme.
 One SwiftUI target supports iPhone/iPad on iOS 17+ and native Mac on macOS 14+.
-Bundle ID: `org.zermo.mailkit`. Selected team: **ZERMO BRANDS LLC — FMYLGYWYXW**.
+Bundle IDs: `org.zermo.mailkit` (Mac) and `org.zermo.mailkit.ios` (iPhone/iPad; the original ID belonged to a deleted App Store Connect record and cannot be reused). Selected team: **ZERMO BRANDS LLC — FMYLGYWYXW**.
 Version: **0.2.0 (8)**.
 
 These are clients of the existing MailKit engine. Python, IMAP/SMTP connections,
@@ -53,7 +53,7 @@ SMTP AUTH policy, and regional hosts still apply.
 
 ## Register OAuth clients
 
-- Google: create an iOS OAuth client for `org.zermo.mailkit`. Use its client ID
+- Google: create an iOS OAuth client for `org.zermo.mailkit.ios`. Use its client ID
   in account setup. The callback uses the reversed client ID followed by
   `:/oauthredirect`; for example `com.googleusercontent.apps.CLIENT:/oauthredirect`.
   Configure the consent screen, allowed test users, and the `https://mail.google.com/`

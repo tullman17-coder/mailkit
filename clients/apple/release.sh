@@ -60,11 +60,12 @@ mac)
   print "Installed MailKit build $build in ~/Applications."
   ;;
 testflight|upload)
-  # TestFlight needs an app record for the bundle ID; it cannot be created by the upload.
-  if (( $+commands[asc] )) && listing=$(asc apps list --bundle-id org.zermo.mailkit --output json 2>/dev/null) &&
+  # TestFlight needs an app record for the iOS bundle ID; the upload cannot create one.
+  # (org.zermo.mailkit belonged to a deleted app record, and Apple never reuses those.)
+  if (( $+commands[asc] )) && listing=$(asc apps list --bundle-id org.zermo.mailkit.ios --output json 2>/dev/null) &&
      [[ $(print -r -- $listing | python3 -c 'import json, sys; print(len(json.load(sys.stdin).get("data", [])))') == 0 ]]; then
-    print -u2 "App Store Connect has no app for org.zermo.mailkit yet. Create it first (App Store Connect > Apps > +,"
-    print -u2 "or: asc web apps create --name MailKit --bundle-id org.zermo.mailkit --sku mailkit-ios), then run this again."
+    print -u2 "App Store Connect has no app for org.zermo.mailkit.ios yet. Create it first (App Store Connect > Apps > +,"
+    print -u2 "or: asc web apps create --name \"MailKit by Zermo\" --bundle-id org.zermo.mailkit.ios --sku org.zermo.mailkit.ios), then run this again."
     exit 1
   fi
   archive=build/MailKit-$build.xcarchive
