@@ -2,8 +2,8 @@
 
 Open `clients/apple/MailKit.xcodeproj` in Xcode and select the shared **MailKit** scheme.
 One SwiftUI target supports iPhone/iPad on iOS 17+ and native Mac on macOS 14+.
-Bundle ID: `org.zermo.mailkit`. Selected team: **ZERMO BRANDS LLC — FMYLGYWYXW**.
-Version: **0.2.0 (6)**.
+Bundle IDs: `org.zermo.mailkit` (Mac) and `org.zermo.mailkit.ios` (iPhone/iPad; the original ID belonged to a deleted App Store Connect record and cannot be reused). Selected team: **ZERMO BRANDS LLC — FMYLGYWYXW**.
+Version: **0.2.0 (9)**. iPhone Duo: built with the iOS 27.2 SDK (full inner display) and supports multiple windows; App Store Connect has no Duo-specific setting.
 
 These are clients of the existing MailKit engine. Python, IMAP/SMTP connections,
 mail credentials, indexing, and routing rules run on your Mac or server. iOS does
@@ -21,9 +21,18 @@ engine. On a physical iPhone, loopback means the phone itself.
 Run the updated engine behind a TLS reverse proxy on a host you control. Keep its
 HTTP listener on `127.0.0.1`. For example, a Caddy site with your actual DNS name
 can use `reverse_proxy 127.0.0.1:8765`. Preserve the Authorization header and
-disable caching and request-body logging. For this deployment, use NetBird to
-reach a private HTTPS listener; each testing device must join the NetBird network.
-The VPN does not replace the app's HTTPS certificate validation or bearer token.
+disable caching and request-body logging.
+
+This deployment uses Tailscale Serve on the engine's Mac, which publishes the
+loopback listener as tailnet-only HTTPS with a valid certificate:
+
+```sh
+tailscale serve --bg --https=8443 http://127.0.0.1:8766
+```
+
+Connect the apps to `https://<host>.<tailnet>.ts.net:8443`. Each device must be
+signed in to the same tailnet. The tailnet does not replace the app's HTTPS
+certificate validation or bearer token; undo with `tailscale serve --https=8443 off`.
 
 Existing configurations that deliberately bound HTTP to `0.0.0.0` with
 `allow_remote=true` need to migrate to loopback plus HTTPS before upgrading. The
@@ -44,7 +53,7 @@ SMTP AUTH policy, and regional hosts still apply.
 
 ## Register OAuth clients
 
-- Google: create an iOS OAuth client for `org.zermo.mailkit`. Use its client ID
+- Google: create an iOS OAuth client for `org.zermo.mailkit.ios`. Use its client ID
   in account setup. The callback uses the reversed client ID followed by
   `:/oauthredirect`; for example `com.googleusercontent.apps.CLIENT:/oauthredirect`.
   Configure the consent screen, allowed test users, and the `https://mail.google.com/`
@@ -65,13 +74,20 @@ declares the MailKit URL scheme in Info.plist.
 The message list starts with an account tab rail. On macOS, the side rail lists
 the selected account's Inbox, Spam, Deleted, Sent, and provider/custom folders,
 while the main pane switches between the message list and reader. iPhone and iPad
-retain the compact mailbox rail. Navigation is account → mailbox → message. The
+retain the compact mailbox rail. Navigation is account → mailbox → message. When
+an account has several folders with one role (Gmail's `[Gmail]/Trash` plus an
+imported `Trash`), only the provider's folder takes the friendly name; the others
+keep their real names, so no two entries look alike. The app reopens the last
+account tab and mailbox, and returning to it refreshes in place without losing
+the open account, mailbox, search, or message. The
 app can list/search/read mail,
 compose/reply, change flags/read state, move/archive messages, test/remove
 accounts, and create account-scoped subject routing rules with tag/move actions.
 HTML bodies preserve sender styling while disabling scripts, remote resources,
-embedded navigation, and persistent web storage. Link taps open externally. Plain
-text uses native selectable text.
+embedded navigation, and persistent web storage. When a message references images
+on the web, the reader offers **Load images** for that message; it then allows
+HTTPS images only, which tells the sender the message was opened. Link taps open
+externally. Plain text uses native selectable text.
 
 The message list defaults to newest date first, with visible date, sender A–Z,
 and subject A–Z sorting. Dates are compared as timestamps across time zones;

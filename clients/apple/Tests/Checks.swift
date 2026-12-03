@@ -22,6 +22,11 @@ struct Checks {
             assert(incoming["tls"] as! Bool != incoming["starttls"] as! Bool)
             assert(outgoing["tls"] as! Bool != outgoing["starttls"] as! Bool)
         }
+        var gmailForm = AccountForm()
+        gmailForm.apply(ProviderPreset.all.first { $0.id == "gmail" }!)
+        assert(!gmailForm.preset.requiresOAuth, "Gmail accounts are added with an app password")
+        assert(gmailForm.body["provider"] as? String == "gmail" && gmailForm.body["auth"] as? String == "app_password")
+        assert((gmailForm.body["imap"] as! [String: Any])["host"] as? String == "imap.gmail.com")
         let fixture = #"{"id":"m1","account_id":"work","native_id":"42","mailbox":"INBOX","subject":"Example","date":"2026-09-10T12:00:00Z","snippet":"Body","from":[{"address":"sender@example.com","name":"Sender"}],"to":[],"reply_to":[],"unread":true,"flagged":false,"has_attachments":false,"body_text":"Body","body_html":null}"#
         let message = try JSONDecoder().decode(MailMessage.self, from: Data(fixture.utf8))
         assert(message.accountID == "work" && message.nativeID == "42" && message.bodyText == "Body")
@@ -31,6 +36,18 @@ struct Checks {
         richFixture["body_html"] = "<p style=\"color: rebeccapurple\">Styled sender mail</p>"
         let richMessage = try JSONDecoder().decode(MailMessage.self, from: JSONSerialization.data(withJSONObject: richFixture))
         assert(richMessage.renderableHTML == "<p style=\"color: rebeccapurple\">Styled sender mail</p>")
+        for (html, remote) in [
+            ("<img src=\"https://cdn.example.com/logo.png\">", true),
+            ("<IMG SRC='http://cdn.example.com/a.gif'>", true),
+            ("<td background=\"https://cdn.example.com/bg.jpg\">", true),
+            ("<div style=\"background-image: url( 'https://cdn.example.com/hero.jpg')\">", true),
+            ("<img src=\"data:image/png;base64,AAAA\"><p>Visit https://example.com</p>", false),
+            ("<img src=\"cid:logo@example\">", false)
+        ] {
+            richFixture["body_html"] = html
+            let candidate = try JSONDecoder().decode(MailMessage.self, from: JSONSerialization.data(withJSONObject: richFixture))
+            assert(candidate.hasRemoteImages == remote, html)
+        }
         richFixture["body_html"] = " \n"
         let blankRichMessage = try JSONDecoder().decode(MailMessage.self, from: JSONSerialization.data(withJSONObject: richFixture))
         assert(blankRichMessage.renderableHTML == nil)
@@ -66,6 +83,17 @@ struct Checks {
         assert(orderedFolders.map(\.name) == ["INBOX", "Junk Email", "Deleted Items", "Sent Mail", "Drafts", "All Mail", "Starred", "Team"])
         assert(orderedFolders.map(\.railTitle) == ["Inbox", "Spam", "Deleted", "Sent", "Drafts", "All Mail", "Starred", "Team"])
         assert(MailFolder.railOrdered(folders.filter { $0.role != "inbox" }).first?.name == "Junk Email")
+        // Gmail with imported folders: several share the trash and sent roles. Every entry must stay distinct.
+        let gmail = try JSONDecoder().decode([MailFolder].self, from: Data(#"[{"name":"INBOX","role":"inbox","unseen":0,"selectable":true},{"name":"Trash","role":"trash","unseen":0,"selectable":true},{"name":"[Gmail]/Sent Mail","role":"sent","unseen":0,"selectable":true},{"name":"[Gmail]/Spam","role":"junk","unseen":0,"selectable":true},{"name":"[Gmail]/Trash","role":"trash","unseen":0,"selectable":true},{"name":"me@example.com/Sent","role":"sent","unseen":0,"selectable":true},{"name":"me@example.com/Trash","role":"trash","unseen":0,"selectable":true},{"name":"[Gmail]/Important","role":"custom","unseen":0,"selectable":true},{"name":"Affirm","role":"custom","unseen":0,"selectable":true}]"#.utf8))
+        let gmailTitles = MailFolder.titles(gmail)
+        let gmailOrdered = MailFolder.railOrdered(gmail)
+        assert(gmailOrdered.map { gmailTitles[$0.id]! } == ["Inbox", "Spam", "Deleted", "Sent", "Affirm", "Important", "me@example.com/Sent", "me@example.com/Trash", "Trash"])
+        assert(gmailTitles["[Gmail]/Trash"] == "Deleted" && gmailTitles["[Gmail]/Sent Mail"] == "Sent")
+        assert(Set(gmailTitles.values).count == gmail.count, "Folder titles must be unique")
+        // A shortened name that would collide falls back to the full server name.
+        let clash = try JSONDecoder().decode([MailFolder].self, from: Data(#"[{"name":"INBOX.Trash","role":"trash","unseen":0,"selectable":true},{"name":"Trash","role":"trash","unseen":0,"selectable":true},{"name":"[Gmail]/Trash","role":"trash","unseen":0,"selectable":true}]"#.utf8))
+        let clashTitles = MailFolder.titles(clash)
+        assert(clashTitles == ["[Gmail]/Trash": "Deleted", "INBOX.Trash": "INBOX.Trash", "Trash": "Trash"], "\(clashTitles)")
         for (payload, verified) in [
             (#"{"ok":true,"mailboxes":["INBOX"]}"#, false),
             (#"{"ok":true,"imap":true,"smtp":false}"#, false),
@@ -75,6 +103,16 @@ struct Checks {
             let result = try JSONDecoder().decode(AccountConnectionTest.self, from: Data(payload.utf8))
             assert(result.summary.contains("authentication succeeded") == verified)
         }
+        let suite = "mailkit.checks.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        assert(LastLocation.read(defaults) == (nil, nil))
+        LastLocation.save(account: "work", folder: "[Gmail]/All Mail", defaults)
+        assert(LastLocation.read(defaults) == ("work", "[Gmail]/All Mail"))
+        LastLocation.save(account: "home", folder: nil, defaults)
+        assert(LastLocation.read(defaults) == ("home", nil), "Switching accounts must not reuse the previous account's mailbox")
+        LastLocation.clear(defaults)
+        assert(LastLocation.read(defaults) == (nil, nil))
+        defaults.removePersistentDomain(forName: suite)
         if CommandLine.arguments.count > 1 {
             let api = MailAPI(base: try EngineAddress.parse(CommandLine.arguments[1]), token: "local-fixture-token")
             let accounts: [MailAccount] = try await api.request(["accounts"])
@@ -91,6 +129,6 @@ struct Checks {
             let echoed: MailAccount = try await api.request(["echo", "work+test@example.com"], query: ["mailbox": "Saved & receipts/2026"], method: "POST", body: ["name": "Example"])
             assert(echoed.id == "work+test@example.com")
         }
-        print("Apple checks passed: secure URLs, providers, TLS, API decoding, connection compatibility, chronological sorting and mailbox filter queries.")
+        print("Apple checks passed: secure URLs, providers, TLS, API decoding, connection compatibility, chronological sorting, mailbox filter queries and last-location restore.")
     }
 }
