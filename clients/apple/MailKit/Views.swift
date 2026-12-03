@@ -1,6 +1,17 @@
 import SwiftUI
 import WebKit
 
+#if os(iOS)
+private enum MailConsole {
+    static let navy = Color(red: 0.06, green: 0.10, blue: 0.19)
+    static let ivory = Color(red: 0.98, green: 0.94, blue: 0.85)
+    static let gold = Color(red: 0.98, green: 0.84, blue: 0.50)
+    static let crimson = Color(red: 0.65, green: 0.16, blue: 0.28)
+    static let cobalt = Color(red: 0.19, green: 0.34, blue: 0.66)
+    static let green = Color(red: 0.65, green: 0.94, blue: 0.31)
+}
+#endif
+
 private let mailAccent = Color(red: 0.55, green: 0.19, blue: 0.28)
 
 struct MailRootView: View {
@@ -11,6 +22,11 @@ struct MailRootView: View {
     @State private var showingSettings = false
     @State private var draft: ComposeDraft?
     @State private var preferredCompactColumn: NavigationSplitViewColumn = .content
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var agentToolboxOpen = false
+    #endif
 
     var body: some View {
         Group {
@@ -67,15 +83,86 @@ struct MailRootView: View {
         .navigationSplitViewStyle(.prominentDetail)
         .frame(minWidth: 760, minHeight: 480)
         #else
-        NavigationSplitView(preferredCompactColumn: $preferredCompactColumn) {
-            mailboxSidebar
-        } content: {
-            MessageListView(draft: $draft, addingAccount: $addingAccount, showingSettings: $showingSettings)
-        } detail: {
-            messageDetail
+        GeometryReader { geometry in
+            if horizontalSizeClass == .regular && geometry.size.width >= 600 {
+                consoleNavigation(width: geometry.size.width)
+            } else {
+                NavigationSplitView(preferredCompactColumn: $preferredCompactColumn) {
+                    mailboxSidebar
+                } content: {
+                    MessageListView(draft: $draft, addingAccount: $addingAccount, showingSettings: $showingSettings)
+                } detail: {
+                    messageDetail
+                }
+                .onAppear {
+                    preferredCompactColumn = store.selectedMessage == nil ? .content : .detail
+                }
+            }
         }
         #endif
     }
+
+    #if os(iOS)
+    private func consoleNavigation(width: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            ViewThatFits(in: .horizontal) {
+                consoleHeader(iconOnly: false)
+                consoleHeader(iconOnly: true)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .background(MailConsole.navy)
+            .foregroundStyle(MailConsole.ivory)
+            .tint(MailConsole.gold)
+            HStack(spacing: 0) {
+                NavigationStack {
+                    MessageListView(draft: $draft, addingAccount: $addingAccount, showingSettings: $showingSettings, usesFixedHeader: true)
+                }
+                .frame(width: min(300, max(200, width / 3)))
+                Divider()
+                NavigationStack { messageDetail }
+                    .frame(maxWidth: .infinity)
+                    .layoutPriority(1)
+                if agentToolboxOpen && !dynamicTypeSize.isAccessibilitySize {
+                    Divider()
+                    AgentToolboxPreview { agentToolboxOpen = false }
+                        .frame(width: min(220, max(180, width / 4)))
+                }
+            }
+        }
+        .background(MailConsole.navy)
+        .sheet(isPresented: Binding(
+            get: { agentToolboxOpen && dynamicTypeSize.isAccessibilitySize },
+            set: { if !$0 && dynamicTypeSize.isAccessibilitySize { agentToolboxOpen = false } }
+        )) {
+            AgentToolboxPreview { agentToolboxOpen = false }
+        }
+    }
+
+    private func consoleHeader(iconOnly: Bool) -> some View {
+        HStack {
+            Label("My inbox", systemImage: "tray.fill")
+                .font(.headline.monospaced())
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 12)
+            Button("Settings", systemImage: "gearshape") { showingSettings = true }
+                .labelStyle(.iconOnly)
+                .frame(minWidth: 44, minHeight: 44)
+            Button("Compose", systemImage: "square.and.pencil") {
+                draft = ComposeDraft(accountID: store.selectedAccount?.id ?? "")
+            }
+            .labelStyle(.iconOnly)
+            .frame(minWidth: 44, minHeight: 44)
+            .disabled(store.accounts.isEmpty)
+            Button(agentToolboxOpen ? "Hide agent toolbox" : "Show agent toolbox", systemImage: "sparkles.rectangle.stack") {
+                agentToolboxOpen.toggle()
+            }
+            .labelStyle(ConsoleControlLabel(iconOnly: iconOnly))
+            .frame(minWidth: 44, minHeight: 44)
+        }
+        .buttonStyle(.plain)
+    }
+    #endif
 
     private var mailboxSidebar: some View {
         let titles = MailFolder.titles(store.mailboxes)
@@ -116,6 +203,49 @@ struct MailRootView: View {
         }
     }
 }
+
+#if os(iOS)
+private struct ConsoleControlLabel: LabelStyle {
+    var iconOnly: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack {
+            configuration.icon
+            if !iconOnly { configuration.title }
+        }
+    }
+}
+
+// Visual-only: does not read, classify, or move mail.
+private struct AgentToolboxPreview: View {
+    var close: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Image(systemName: "sparkles.rectangle.stack")
+                Text("AGENT TOOLBOX").font(.caption.weight(.bold)).tracking(1)
+                Spacer(minLength: 0)
+                Button("Close agent toolbox", systemImage: "xmark", action: close).labelStyle(.iconOnly)
+            }
+            .foregroundStyle(MailConsole.gold)
+            Rectangle().fill(MailConsole.crimson).frame(height: 3)
+            Text("Your assistant, close at hand.").font(.headline).foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Visual preview. Agent features are not connected yet.").font(.subheadline)
+                .foregroundStyle(.white.opacity(0.86)).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            HStack(spacing: 6) {
+                Circle().fill(MailConsole.green).frame(width: 6, height: 6)
+                Text("PREVIEW").font(.caption2.weight(.bold)).tracking(1)
+            }.foregroundStyle(.white)
+        }
+        .padding(16)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(MailConsole.navy)
+        .accessibilityElement(children: .contain)
+    }
+}
+#endif
 
 private struct ConnectionView: View {
     @Environment(MailStore.self) private var store
@@ -169,6 +299,7 @@ private struct MessageListView: View {
     @Binding var draft: ComposeDraft?
     @Binding var addingAccount: Bool
     @Binding var showingSettings: Bool
+    var usesFixedHeader = false
     @AppStorage("mailkit.messageSort") private var sortOrder: MessageSort = .newest
 
     var body: some View {
@@ -179,25 +310,7 @@ private struct MessageListView: View {
             }
         })) {
             ForEach(sortOrder.apply(to: store.messages)) { message in
-                NavigationLink(value: message.id) {
-                    HStack(alignment: .top, spacing: 10) {
-                        Circle().fill(message.unread ? Color.accentColor : .clear).frame(width: 7, height: 7).padding(.top, 7)
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Text(message.from.map(\.display).joined(separator: ", ")).fontWeight(message.unread ? .semibold : .regular).lineLimit(1)
-                                Spacer(minLength: 4)
-                                if message.flagged { Image(systemName: "flag.fill").font(.caption).foregroundStyle(.orange).accessibilityLabel("Flagged") }
-                                if message.hasAttachments { Image(systemName: "paperclip").font(.caption).accessibilityLabel("Has attachments") }
-                            }
-                            Text(message.subject.isEmpty ? "(No subject)" : message.subject).font(.subheadline).lineLimit(1)
-                            Text(message.snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                            Text(message.displayDate).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(message.unread ? "Unread. " : "")\(message.flagged ? "Flagged. " : "")\(message.from.map(\.display).joined(separator: ", ")). \(message.subject). \(message.displayDate). \(message.snippet)")
-                }
+                messageRow(message)
                 .swipeActions(edge: .trailing) {
                     Button(message.flagged ? "Unflag" : "Flag", systemImage: message.flagged ? "flag.slash" : "flag") {
                         store.perform { try await store.mutateMessage(message, action: message.flagged ? "unflag" : "flag") }
@@ -238,15 +351,54 @@ private struct MessageListView: View {
                 Button("Refresh", systemImage: "arrow.clockwise") { store.perform { try await store.refresh() } }
                     .disabled(store.busy || store.selectedFolder == nil)
             }
-            ToolbarItem {
-                Button("Settings", systemImage: "gearshape") { showingSettings = true }
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button("Compose", systemImage: "square.and.pencil") {
-                    draft = ComposeDraft(accountID: store.selectedAccount?.id ?? "")
-                }.disabled(store.accounts.isEmpty)
+            if !usesFixedHeader {
+                ToolbarItem {
+                    Button("Settings", systemImage: "gearshape") { showingSettings = true }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Compose", systemImage: "square.and.pencil") {
+                        draft = ComposeDraft(accountID: store.selectedAccount?.id ?? "")
+                    }.disabled(store.accounts.isEmpty)
+                }
             }
         }
+    }
+
+    @ViewBuilder private func messageRow(_ message: MailMessage) -> some View {
+        if usesFixedHeader {
+            Button {
+                store.navigate { try await store.openMessage(message) }
+            } label: {
+                messageLabel(message)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .listRowBackground(store.selectedMessage?.id == message.id ? Color.accentColor.opacity(0.16) : nil)
+            .accessibilityAddTraits(store.selectedMessage?.id == message.id ? .isSelected : [])
+        } else {
+            NavigationLink(value: message.id) { messageLabel(message) }
+        }
+    }
+
+    private func messageLabel(_ message: MailMessage) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Circle().fill(message.unread ? Color.accentColor : .clear).frame(width: 7, height: 7).padding(.top, 7)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(message.from.map(\.display).joined(separator: ", ")).fontWeight(message.unread ? .semibold : .regular).lineLimit(1)
+                    Spacer(minLength: 4)
+                    if message.flagged { Image(systemName: "flag.fill").font(.caption).foregroundStyle(.orange).accessibilityLabel("Flagged") }
+                    if message.hasAttachments { Image(systemName: "paperclip").font(.caption).accessibilityLabel("Has attachments") }
+                }
+                Text(message.subject.isEmpty ? "(No subject)" : message.subject).font(.subheadline).lineLimit(1)
+                Text(message.snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                Text(message.displayDate).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(message.unread ? "Unread. " : "")\(message.flagged ? "Flagged. " : "")\(message.from.map(\.display).joined(separator: ", ")). \(message.subject). \(message.displayDate). \(message.snippet)")
     }
 }
 
@@ -297,8 +449,8 @@ private struct MailboxRails: View {
                                 }
                                 .padding(.horizontal, 12)
                                 .frame(minHeight: 44)
-                                .foregroundStyle(selected ? Color.accentColor : .primary)
-                                .background(selected ? Color.accentColor.opacity(0.14) : .clear, in: Capsule())
+                                .foregroundStyle(selected ? MailConsole.gold : MailConsole.ivory)
+                                .background(selected ? MailConsole.cobalt : .clear, in: Capsule())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Mailbox: \(titles[folder.id] ?? folder.railTitle)")
@@ -342,7 +494,14 @@ private struct MailboxRails: View {
             .padding(.vertical, 10)
             .disabled(store.selectedFolder == nil)
         }
+        #if os(iOS)
+        .background(MailConsole.navy)
+        .foregroundStyle(MailConsole.ivory)
+        .tint(MailConsole.gold)
+        .environment(\.colorScheme, .dark)
+        #else
         .background(.bar)
+        #endif
     }
 }
 
@@ -366,7 +525,11 @@ private struct AccountTab: View {
             .frame(minHeight: 44)
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
+            #if os(iOS)
+            .background(selected ? MailConsole.cobalt : MailConsole.crimson.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+            #else
             .background(selected ? Color.accentColor.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 10))
+            #endif
             .overlay(alignment: .bottom) {
                 Capsule().fill(selected ? Color.accentColor : .clear).frame(height: 3)
             }
@@ -402,6 +565,12 @@ private struct MessageDetailView: View {
             // No .textSelection here: on macOS, selectable SwiftUI text in this view sends the
             // accessibility tree into unbounded recursion (stack overflow) while a message loads.
             .padding()
+            #if os(iOS)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MailConsole.navy)
+            .foregroundStyle(MailConsole.ivory)
+            .environment(\.colorScheme, .dark)
+            #endif
             if message.hasRemoteImages && !showRemoteImages {
                 HStack {
                     Label("Images from the sender are hidden to protect your privacy.", systemImage: "photo")
